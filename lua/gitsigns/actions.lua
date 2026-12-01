@@ -1298,6 +1298,7 @@ function M.refresh(callback)
   require('gitsigns.current_line_blame').refresh()
   async_run(callback, function()
     for k, v in pairs(cache) do
+      v.git_obj:refresh()
       v:invalidate(true)
       manager.update(k)
     end
