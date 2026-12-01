@@ -92,6 +92,29 @@ describe('actions', function()
     setup_gitsigns(test_config)
   end)
 
+  it('reloads the index on manual refresh after external staging', function()
+    setup_test_repo({ test_file_text = { 'original' } })
+    edit(test_file)
+    wait_for_attach()
+
+    set_lines(0, -1, { 'updated' })
+    expect_hunks({ '@@ -1,1 +1,1 @@' })
+
+    -- The Git watcher is disabled in test_config. Refresh must find the new blob.
+    write_to_file(test_file, { 'updated' })
+    git('add', test_file)
+    exec_lua(function()
+      local async = require('gitsigns.async')
+      async
+        .run(function()
+          async.await(1, require('gitsigns').refresh)
+        end)
+        :wait(5000)
+    end)
+
+    expect_hunks({})
+  end)
+
   it('works with commands', function()
     setup_test_repo()
     edit(test_file)
