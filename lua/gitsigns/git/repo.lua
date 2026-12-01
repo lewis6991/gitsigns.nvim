@@ -434,9 +434,12 @@ end
 --- Get version of file in the index, return array lines
 --- @param object string
 --- @param encoding? string
+--- @param filter_path? string
 --- @return string[] stdout, string? stderr
-function M:get_show_text(object, encoding)
-  local stdout, stderr = self:command({ 'show', object }, { text = false, ignore_error = true })
+function M:get_show_text(object, encoding, filter_path)
+  local cmd = filter_path and { 'cat-file', '--filters', '--path=' .. filter_path, object }
+    or { 'show', object }
+  local stdout, stderr = self:command(cmd, { text = false, ignore_error = true })
 
   if encoding and encoding ~= '' and encoding ~= 'utf-8' then
     -- Decode line endings with the text before splitting into UTF-8 lines.
@@ -448,14 +451,25 @@ function M:get_show_text(object, encoding)
 end
 
 --- @async
+--- Whether `relpath` has a `filter` gitattribute (git-crypt, git-lfs, ...).
+--- @param relpath string
+--- @return boolean
+function M:has_filter(relpath)
+  local v = self:check_attr('filter', { relpath })[relpath]
+  return v ~= nil and v ~= 'unspecified' and v ~= 'unset'
+end
+
+--- @async
 --- Get version of file at revision. If the path was renamed after `revision`,
 --- resolve the old path before reading the blob.
 --- @param revision string
 --- @param relpath string
 --- @param encoding? string
+--- @param filtered? boolean
 --- @return string[] stdout, string? stderr
-function M:get_show_text_at_revision(revision, relpath, encoding)
-  local stdout, stderr = self:get_show_text(revision .. ':' .. relpath, encoding)
+function M:get_show_text_at_revision(revision, relpath, encoding, filtered)
+  local obj = revision .. ':' .. relpath
+  local stdout, stderr = self:get_show_text(obj, encoding, filtered and relpath or nil)
 
   if
     stderr
@@ -469,7 +483,9 @@ function M:get_show_text_at_revision(revision, relpath, encoding)
       or self:log_rename_status(revision, relpath)
     if old_path then
       log.dprintf('found rename %s -> %s', old_path, relpath)
-      stdout, stderr = self:get_show_text(revision .. ':' .. old_path, encoding)
+      local old_filtered = self:has_filter(old_path)
+      stdout, stderr =
+        self:get_show_text(revision .. ':' .. old_path, encoding, old_filtered and old_path or nil)
     end
   end
 

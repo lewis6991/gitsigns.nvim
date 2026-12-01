@@ -170,17 +170,27 @@ function Obj:get_show_text(revision, relpath)
     return {}
   end
 
-  if revision then
-    --- @cast relpath -?
-    return self.repo:get_show_text_at_revision(revision, relpath, self.encoding)
-  end
-
-  if self.object_missing or not self.object_name then
+  if not revision and (self.object_missing or not self.object_name) then
     log.dprint('no base object')
     return { '' }
   end
 
-  return self.repo:get_show_text(self.object_name, self.encoding)
+  local filtered = relpath ~= nil and self.repo:has_filter(relpath)
+
+  local stdout, stderr
+  if revision then
+    --- @cast relpath -?
+    stdout, stderr = self.repo:get_show_text_at_revision(revision, relpath, self.encoding, filtered)
+  else
+    stdout, stderr =
+      self.repo:get_show_text(assert(self.object_name), self.encoding, filtered and relpath or nil)
+  end
+
+  if filtered and self.normalize_crlf then
+    stdout = util.strip_cr(stdout, stdout[#stdout] ~= '')
+  end
+
+  return stdout, stderr
 end
 
 --- @param file string

@@ -468,4 +468,137 @@ describe('git', function()
 
     eq({}, result)
   end)
+
+  --- Configure a symmetric filter, so the stored blob differs from the working tree.
+  local function setup_rot13_repo()
+    helpers.git_init_scratch()
+    git('config', 'filter.rot13.clean', 'tr a-zA-Z n-za-mN-ZA-M')
+    git('config', 'filter.rot13.smudge', 'tr a-zA-Z n-za-mN-ZA-M')
+    write_to_file(scratch .. '/.gitattributes', { '*.txt filter=rot13' })
+    write_to_file(scratch .. '/file.txt', { 'hello' })
+    git('add', '.')
+    git('commit', '-m', 'init commit')
+  end
+
+  it('reads revision text through the smudge filter', function()
+    setup_rot13_repo()
+    helpers.setup_gitsigns(helpers.test_config)
+    helpers.edit(scratch .. '/file.txt')
+    helpers.wait_for_attach()
+
+    local text = exec_lua(function()
+      local async = require('gitsigns.async')
+      local bcache = assert(require('gitsigns.cache').cache[vim.api.nvim_get_current_buf()])
+      return async
+        .run(function()
+          return (bcache.git_obj:get_show_text('HEAD'))
+        end)
+        :wait(5000)
+    end)
+
+    eq({ 'hello', '' }, text)
+  end)
+
+  it('uses the smudge filtered index text as the comparison base', function()
+    setup_rot13_repo()
+    helpers.setup_gitsigns(helpers.test_config)
+    helpers.edit(scratch .. '/file.txt')
+    helpers.wait_for_attach()
+
+    local text = exec_lua(function()
+      local bcache = assert(require('gitsigns.cache').cache[vim.api.nvim_get_current_buf()])
+      return bcache.compare_text
+    end)
+
+    eq({ 'hello', '' }, text)
+  end)
+
+  it('compares filtered files that also have line-ending conversion', function()
+    helpers.git_init_scratch()
+    git('config', 'filter.rot13.clean', 'tr a-zA-Z n-za-mN-ZA-M')
+    git('config', 'filter.rot13.smudge', 'tr a-zA-Z n-za-mN-ZA-M')
+    write_to_file(scratch .. '/.gitattributes', { '*.txt filter=rot13 text eol=crlf' })
+    local f = assert(io.open(scratch .. '/file.txt', 'wb'))
+    f:write('hello\r\nworld\r\n')
+    f:close()
+    git('add', '.')
+    git('commit', '-m', 'init commit')
+
+    helpers.setup_gitsigns(helpers.test_config)
+    helpers.edit(scratch .. '/file.txt')
+    helpers.wait_for_attach()
+
+    local result = exec_lua(function()
+      local bcache = assert(require('gitsigns.cache').cache[vim.api.nvim_get_current_buf()])
+      return { compare_text = bcache.compare_text, hunks = #(bcache.hunks or {}) }
+    end)
+
+    eq({ compare_text = { 'hello', 'world', '' }, hunks = 0 }, result)
+  end)
+
+  it('reads the conflict base through the smudge filter', function()
+    setup_rot13_repo()
+    git('checkout', '-b', 'other')
+    write_to_file(scratch .. '/file.txt', { 'THEIRS' })
+    git('commit', '-am', 'theirs')
+    git('checkout', '-')
+    write_to_file(scratch .. '/file.txt', { 'OURS' })
+    git('commit', '-am', 'ours')
+    -- The merge conflicts, so only the index stages 1, 2 and 3 exist for the file.
+    fn.system({ 'git', '-C', scratch, 'merge', 'other' })
+
+    helpers.setup_gitsigns(helpers.test_config)
+    helpers.edit(scratch .. '/file.txt')
+    helpers.wait_for_attach()
+
+    local text = exec_lua(function()
+      local bcache = assert(require('gitsigns.cache').cache[vim.api.nvim_get_current_buf()])
+      return bcache.compare_text
+    end)
+
+    eq({ 'hello', '' }, text)
+  end)
+
+  -- The old blob was stored under the old path, so that path's filter must be used.
+  for name, attrs in pairs({
+    ['only the new path has the filter'] = { 'new/*.txt filter=rot13' },
+    ['only the old path has the filter'] = { 'old/*.txt filter=rot13' },
+  }) do
+    it('reads a renamed file through the filter of its old path: ' .. name, function()
+      helpers.git_init_scratch()
+      git('config', 'filter.rot13.clean', 'tr a-zA-Z n-za-mN-ZA-M')
+      git('config', 'filter.rot13.smudge', 'tr a-zA-Z n-za-mN-ZA-M')
+      mkdir(scratch .. '/old')
+      mkdir(scratch .. '/new')
+      write_to_file(scratch .. '/.gitattributes', attrs)
+
+      -- Digits survive rot13, so Git still detects the rename by similarity.
+      local lines = {}
+      for i = 1, 20 do
+        lines[#lines + 1] = ('%d%d%d%d-%d%d%d%d'):format(i, i, i, i, i, i, i, i)
+      end
+      lines[#lines + 1] = 'hello'
+      write_to_file(scratch .. '/old/file.txt', lines)
+      git('add', '.')
+      git('commit', '-m', 'init commit')
+      git('mv', 'old/file.txt', 'new/file.txt')
+      git('commit', '-m', 'rename file')
+
+      helpers.setup_gitsigns(helpers.test_config)
+      helpers.edit(scratch .. '/new/file.txt')
+      helpers.wait_for_attach()
+
+      local text = exec_lua(function()
+        local async = require('gitsigns.async')
+        local bcache = assert(require('gitsigns.cache').cache[vim.api.nvim_get_current_buf()])
+        return async
+          .run(function()
+            return (bcache.git_obj:get_show_text('HEAD~1'))
+          end)
+          :wait(5000)
+      end)
+
+      eq('hello', text[#text - 1])
+    end)
+  end
 end)
