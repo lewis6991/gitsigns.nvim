@@ -178,22 +178,31 @@ end)
 --- @async
 --- @private
 --- @param staged? boolean
---- @return boolean
+--- @return boolean ready, string? err
 function CacheEntry:wait_for_hunks(staged)
   if staged and not config.signs_staged_enable then
-    return false
+    return false, 'Staged signs are disabled'
   end
 
   local hunks_key = staged and 'hunks_staged' or 'hunks'
 
-  for _ = 1, 10 do
+  -- Check once without waiting, then retry up to ten times.
+  for attempt = 0, 10 do
+    if attempt > 0 then
+      sleep(100)
+    end
+
+    -- The buffer can be detached or attached again while we wait.
+    if M.cache[self.bufnr] ~= self or not api.nvim_buf_is_valid(self.bufnr) then
+      return false, 'Buffer is no longer attached'
+    end
+
     if self[hunks_key] ~= nil then
       return true
     end
-    sleep(100)
   end
 
-  return self[hunks_key] ~= nil
+  return false, 'Timed out waiting for hunks'
 end
 
 -- If a file contains has up to this amount of lines, then
@@ -266,7 +275,7 @@ end
 --- @async
 --- @param lnum? integer|[integer, integer]
 --- @param opts? Gitsigns.BlameOpts
---- @return Gitsigns.BlameInfo?
+--- @return Gitsigns.BlameInfo? info, string? err
 function CacheEntry:get_blame(lnum, opts)
   local blame = self.blame
 
@@ -281,7 +290,11 @@ function CacheEntry:get_blame(lnum, opts)
     blame_valid = self:blame_valid(lnum)
   end
   if not blame or not blame_valid then
-    self:wait_for_hunks()
+    local ready, err = self:wait_for_hunks()
+    if not ready then
+      return nil, err
+    end
+
     blame = blame or { entries = {} }
     local Hunks = require('gitsigns.hunks')
     local has_blameable_line = true

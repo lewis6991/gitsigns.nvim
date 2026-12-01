@@ -91,6 +91,105 @@ describe('blame', function()
     helpers.setup_path()
   end)
 
+  it('stops blame when comparison loading times out and recovers when it completes', function()
+    setup_gitsigns(test_config)
+    setup_test_repo({ test_file_text = { 'one', 'two' } })
+    edit(test_file)
+    wait_for_attach()
+
+    exec_lua(function()
+      local bcache = assert(require('gitsigns.cache').cache[vim.api.nvim_get_current_buf()])
+      local get_show_text = bcache.git_obj.get_show_text
+
+      -- Hold one comparison read until the test releases it.
+      bcache.git_obj.get_show_text = function(self, ...)
+        self.get_show_text = get_show_text
+        require('gitsigns.async').await(1, function(cb)
+          _G.complete_comparison = cb
+        end)
+        return get_show_text(self, ...)
+      end
+
+      _G.blame_messages = {}
+      vim.notify = function(msg)
+        table.insert(_G.blame_messages, msg)
+      end
+    end)
+
+    helpers.api.nvim_command('Gitsigns refresh')
+    expectf(function()
+      eq(true, exec_lua('return _G.complete_comparison ~= nil'))
+    end)
+
+    helpers.api.nvim_command('Gitsigns blame')
+    expectf(function()
+      eq({ 'Timed out waiting for hunks' }, exec_lua('return _G.blame_messages'))
+    end)
+    eq(false, exec_lua("return vim.bo.filetype == 'gitsigns-blame'"))
+
+    exec_lua('_G.complete_comparison()')
+    check({ signs = {} })
+    open_blame_panel()
+  end)
+
+  it('stops blame if the buffer is detached while waiting for hunks', function()
+    setup_gitsigns(test_config)
+    setup_test_repo({ test_file_text = { 'one', 'two' } })
+    edit(test_file)
+    wait_for_attach()
+
+    local result = exec_lua(function()
+      local bcache = assert(require('gitsigns.cache').cache[vim.api.nvim_get_current_buf()])
+
+      -- Discard hunks so blame must wait, then detach with the request pending.
+      bcache:invalidate()
+
+      local request = require('gitsigns.async').run(function()
+        return bcache:get_blame(1)
+      end)
+      require('gitsigns').detach()
+
+      local info, err = request:wait(5000)
+      return { available = info ~= nil, err = err }
+    end)
+
+    eq({ available = false, err = 'Buffer is no longer attached' }, result)
+  end)
+
+  it('clears automatic blame quietly when the cache cannot provide blame', function()
+    setup_gitsigns(vim.tbl_deep_extend('force', test_config, {
+      current_line_blame = true,
+      current_line_blame_opts = { delay = 1 },
+    }))
+    setup_test_repo({ test_file_text = { 'one', 'two' } })
+    edit(test_file)
+    wait_for_attach()
+    expectf(function()
+      eq(true, exec_lua('return vim.b.gitsigns_blame_line_dict ~= nil'))
+    end)
+
+    exec_lua(function()
+      _G.blame_requests = 0
+      _G.blame_messages = {}
+      vim.notify = function(msg)
+        table.insert(_G.blame_messages, msg)
+      end
+
+      local bcache = assert(require('gitsigns.cache').cache[vim.api.nvim_get_current_buf()])
+      bcache.get_blame = function()
+        _G.blame_requests = _G.blame_requests + 1
+        return nil, 'Blame is unavailable'
+      end
+      require('gitsigns.current_line_blame').update(bcache.bufnr)
+    end)
+    expectf(function()
+      eq(true, exec_lua('return _G.blame_requests > 0'))
+    end)
+
+    eq(true, exec_lua('return vim.b.gitsigns_blame_line_dict == nil'))
+    eq({}, exec_lua('return _G.blame_messages'))
+  end)
+
   it('keeps cursor line on reblame', function()
     setup_gitsigns(test_config)
     setup_test_repo({

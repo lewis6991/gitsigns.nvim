@@ -177,13 +177,14 @@ return function(opts)
     return
   end
 
-  local loading = vim.defer_fn(function()
-    popup.create({ { { 'Loading...', 'Title' } } }, config.preview_config)
-  end, 1000)
-
   if not bcache:schedule() then
     return
   end
+
+  local loading_win --- @type integer?
+  local loading = vim.defer_fn(function()
+    loading_win = popup.create({ { { 'Loading...', 'Title' } } }, config.preview_config)
+  end, 1000)
 
   local lnum = api.nvim_win_get_cursor(0)[1]
   local popup_winid, popup_bufnr
@@ -193,12 +194,20 @@ return function(opts)
       or api.nvim_get_current_buf() ~= popup_bufnr
         and (api.nvim_get_current_buf() ~= bufnr or api.nvim_win_get_cursor(0)[1] ~= lnum)
   end
-  local info = bcache:get_blame(lnum, opts)
+  local info, err = bcache:get_blame(lnum, opts)
   pcall(function()
     loading:close()
   end)
+  if loading_win and api.nvim_win_is_valid(loading_win) then
+    api.nvim_win_close(loading_win, true)
+  end
 
   if is_stale() then
+    return
+  end
+
+  if err then
+    require('gitsigns.message').error('%s', err)
     return
   end
 
