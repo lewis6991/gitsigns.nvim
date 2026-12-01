@@ -462,7 +462,7 @@ function M.undo_stage_hunk(callback)
     end
 
     bcache.git_obj:lock(function()
-      local hunk = table.remove(bcache.staged_diffs)
+      local hunk = bcache.staged_diffs[#bcache.staged_diffs]
       if not hunk then
         print('No hunks to undo')
         return
@@ -473,6 +473,7 @@ function M.undo_stage_hunk(callback)
         message.error(err)
         return
       end
+      table.remove(bcache.staged_diffs)
     end)
 
     bcache:invalidate(true)
