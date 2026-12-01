@@ -207,6 +207,7 @@ local function update(bufnr)
   end
 
   if not blame_info then
+    reset(bufnr)
     return
   end
 

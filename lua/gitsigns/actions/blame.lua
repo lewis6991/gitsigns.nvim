@@ -492,8 +492,12 @@ function M.blame(opts)
     return
   end
 
-  local lnum = nil
-  bcache:get_blame(lnum, opts)
+  local _, err = bcache:get_blame(nil, opts)
+  if err then
+    require('gitsigns.message').error('%s', err)
+    return
+  end
+
   local blame = assert(bcache.blame)
 
   -- Save position to align 'scrollbind'
