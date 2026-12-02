@@ -142,6 +142,68 @@ local function update_lock(bcache, fn)
   end
 end
 
+--- @param bcache Gitsigns.CacheEntry
+--- @param hunks_changed boolean
+--- @param hunks_staged_changed boolean
+local function notify_update(bcache, hunks_changed, hunks_staged_changed)
+  for _, cb in ipairs(update_callbacks) do
+    cb({
+      bufnr = bcache.bufnr,
+      bcache = bcache,
+      hunks_changed = hunks_changed,
+      hunks_staged_changed = hunks_staged_changed,
+    })
+  end
+end
+
+--- @async
+--- @param bcache Gitsigns.CacheEntry
+--- @param staged? boolean
+--- @return string[]? text
+local function reload_compare_text(bcache, staged)
+  local git_obj = bcache.git_obj
+  local text, err, filter
+  if staged then
+    local revision = git_obj:from_tree() and assert(git_obj.revision) .. '^' or 'HEAD'
+    text, err, filter = git_obj:get_compare_text(revision)
+    bcache.compare_text_head = text
+    bcache.compare_filter_head = filter
+  else
+    if bcache.file_mode then
+      filter = bcache.compare_filter
+      if not bcache.compare_text then
+        filter, err = git_obj.repo:get_filter(assert(git_obj.relpath))
+      end
+      text = util.file_lines(git_obj.file)
+    else
+      text, err, filter = git_obj:get_compare_text()
+    end
+
+    bcache.compare_text = text
+    bcache.compare_filter = filter
+    if not bcache.compare_text_head then
+      bcache.compare_filter_head = nil
+    end
+  end
+
+  if not bcache:schedule() or cache[bcache.bufnr] ~= bcache then
+    return
+  end
+
+  if err and filter then
+    bcache:invalidate(true)
+    notify_update(bcache, true, true)
+    require('gitsigns.message').error_once('%s', err)
+    return
+  end
+
+  if staged then
+    return bcache.compare_text_head
+  else
+    return bcache.compare_text
+  end
+end
+
 --- @async
 --- Ensure updates cannot be interleaved.
 --- Since updates are asynchronous we need to make sure an update isn't performed
@@ -167,50 +229,52 @@ M.update = throttle_async({ hash = 1, schedule = true }, function(bufnr)
 
     local git_obj = bcache.git_obj
     local file_mode = bcache.file_mode
+    local compare_text = bcache.compare_text
 
-    if not bcache.compare_text or config._refresh_staged_on_update or file_mode then
-      if file_mode then
-        bcache.compare_text = util.file_lines(git_obj.file)
-      else
-        bcache.compare_text = git_obj:get_show_text()
-      end
-      if not bcache:schedule(true) then
+    if not compare_text or config._refresh_staged_on_update or file_mode then
+      compare_text = reload_compare_text(bcache)
+      if not compare_text then
         return
       end
     end
 
     local buftext = bcache:buffer_lines()
 
-    bcache.hunks = run_diff(bcache.compare_text, buftext)
+    bcache.hunks = run_diff(compare_text, buftext)
     if not bcache:schedule() then
       return
     end
 
     local bufname = api.nvim_buf_get_name(bufnr)
-    local rev_is_index = not git_obj:from_tree()
 
+    -- Compute staged signs by comparing against HEAD for index-based buffers.
+    -- In Fugitive and Gitsigns revision views, compare against the parent commit.
+    -- Exclude hunks already shown by normal signs.
     if
       config.signs_staged_enable
       and not file_mode
-      and (rev_is_index or bufname:match('^fugitive://') or bufname:match('^gitsigns://'))
+      and (
+        not git_obj:from_tree()
+        or bufname:match('^fugitive://')
+        or bufname:match('^gitsigns://')
+      )
     then
-      if not bcache.compare_text_head or config._refresh_staged_on_update then
-        -- When the revision is from the index, we compare against HEAD to
-        -- show the staged changes.
-        --
-        -- When showing a revision buffer (a buffer that represents the revision
-        -- of a specific file and does not have a corresponding file on disk), we
-        -- utilize the staged signs to represent the changes introduced in that
-        -- revision. Therefore we compare against the previous commit. Note there
-        -- should not be any normal signs for these buffers.
-        local staged_rev = rev_is_index and 'HEAD' or git_obj.revision .. '^'
-        bcache.compare_text_head = git_obj:get_show_text(staged_rev)
-        if not bcache:schedule(true) then
+      local compare_text_head = bcache.compare_text_head
+      if not compare_text_head or config._refresh_staged_on_update then
+        compare_text_head = reload_compare_text(bcache, true)
+        if not compare_text_head then
           return
         end
       end
-      local hunks_head = run_diff(bcache.compare_text_head, buftext)
-      if not bcache:schedule() then
+      local buftext_head = buftext
+      if bcache.compare_filter_head ~= bcache.compare_filter then
+        buftext_head = bcache:buffer_lines(true)
+      end
+      local hunks_head = run_diff(compare_text_head, buftext_head)
+
+      -- A buffer or base change can invalidate the normal diff while we wait.
+      -- Without it, unstaged edits in hunks_head would look staged.
+      if not bcache:schedule(true) or not bcache.hunks then
         return
       end
       bcache.hunks_staged = Hunks.filter_common(hunks_head, bcache.hunks)
@@ -224,17 +288,109 @@ M.update = throttle_async({ hash = 1, schedule = true }, function(bufnr)
     if hunks_changed or hunks_staged_changed then
       bcache.force_next_update = false
 
-      for _, cb in ipairs(update_callbacks) do
-        cb({
-          bufnr = bufnr,
-          bcache = bcache,
-          hunks_changed = hunks_changed,
-          hunks_staged_changed = hunks_staged_changed,
-        })
-      end
+      notify_update(bcache, hunks_changed, hunks_staged_changed)
     end
   end)
 end)
+
+--- Refresh index-based comparisons for all attached views of a file.
+--- @async
+--- @param repo Gitsigns.Repo
+--- @param relpath string
+function M.refresh_file(repo, relpath)
+  for bufnr, entry in pairs(cache) do
+    local git_obj = entry.git_obj
+    if
+      git_obj.repo == repo
+      and git_obj.relpath == relpath
+      and not git_obj:from_tree()
+      and not entry.file_mode
+    then
+      git_obj:refresh()
+
+      -- Refreshing yields, so the buffer may now have a different cache entry.
+      if cache[bufnr] == entry then
+        entry:invalidate(true)
+        M.update(bufnr)
+      end
+    end
+  end
+end
+
+--- Stage captured hunks and update the comparison and undo history.
+--- @async
+--- @param bcache Gitsigns.CacheEntry
+--- @param hunks Gitsigns.Hunk.Hunk[]
+--- @param invert? boolean
+--- @return string? err
+function M.stage_hunks(bcache, hunks, invert)
+  local git_obj = bcache.git_obj
+  local bufnr = bcache.bufnr
+  if cache[bufnr] ~= bcache or git_obj:closed() then
+    return 'Buffer is no longer attached'
+  end
+
+  local filtered = bcache.compare_filter ~= nil
+  if invert and (filtered or bcache.compare_filter_head) then
+    return 'Unstaging hunks is not supported for files with Git filters'
+  end
+
+  local repo = git_obj.repo
+  local compare_text = bcache.compare_text
+  local compare_text_head = bcache.compare_text_head
+
+  local err = repo:lock(function()
+    -- The captured hunks remain usable across buffer edits, but need the same base.
+    if
+      cache[bufnr] ~= bcache
+      or not api.nvim_buf_is_valid(bufnr)
+      or bcache.compare_text ~= compare_text
+      or (invert and bcache.compare_text_head ~= compare_text_head)
+    then
+      return 'Buffer or comparison changed; retry staging'
+    end
+
+    -- Index-only writes can succeed even after the working file is removed.
+    if not util.Path.exists(git_obj.file) then
+      return 'Cannot stage hunks for a file missing from the working tree'
+    end
+
+    if filtered then
+      local stage_err = bcache:stage_filtered_hunks(hunks)
+      if not stage_err then
+        bcache.staged_diffs = {}
+      end
+      return stage_err
+    end
+
+    local stage_err = git_obj:stage_hunks(hunks, invert)
+    if stage_err then
+      return stage_err
+    end
+
+    if invert then
+      -- A staged hunk can use buffer line numbers shifted by unstaged edits.
+      if cache[bufnr] == bcache then
+        git_obj:refresh()
+      end
+    elseif compare_text and bcache.compare_text == compare_text then
+      bcache.compare_text = Hunks.apply_to_text(compare_text, hunks)
+    end
+    vim.list_extend(bcache.staged_diffs, hunks)
+    bcache:invalidate(invert)
+  end)
+
+  if err then
+    return err
+  end
+
+  if filtered then
+    -- Refreshing views can acquire the same lock, so do it after release.
+    M.refresh_file(repo, assert(git_obj.relpath))
+  elseif cache[bufnr] == bcache then
+    M.update(bufnr)
+  end
+end
 
 M.update_sync_debounced = debounce_trailing({
   timeout = function()

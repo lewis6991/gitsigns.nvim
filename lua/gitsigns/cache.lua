@@ -18,6 +18,7 @@ local M = {
 --- @field bufnr              integer
 --- @field file               string
 --- @field compare_text?      string[]
+--- @field compare_filter?    string Git filter associated with cached comparison text.
 --- @field hunks?             Gitsigns.Hunk.Hunk[]
 --- @field force_next_update? boolean
 --- @field head_oid?          string
@@ -28,6 +29,7 @@ local M = {
 --- @field file_mode?         boolean
 ---
 --- @field compare_text_head? string[]
+--- @field compare_filter_head? string Git filter associated with cached HEAD comparison text.
 --- @field hunks_staged?      Gitsigns.Hunk.Hunk[]
 ---
 --- @field staged_diffs       Gitsigns.Hunk.Hunk[]
@@ -65,32 +67,43 @@ function CacheEntry:invalidate(all)
   end
 end
 
---- Get buffer text in the form Git stores in the index.
+--- Get buffer text in the same form as the comparison text.
+--- @param staged? boolean Compare against HEAD instead of the main base.
 --- @return string[]
 --- @return string fileformat Line endings in the returned text.
-function CacheEntry:buffer_lines()
-  -- Revision buffers already contain stored text. Only restore the line endings
-  -- removed when displaying it, without applying working-tree conversion again.
-  local format = vim.b[self.bufnr].gitsigns_revision_format --[[@as Gitsigns.RevisionFormat?]]
-  if format and format.buffer == vim.bo[self.bufnr].fileformat then
-    local lines = util.buf_lines(self.bufnr, false, format.text)
-    return lines, format.text
+function CacheEntry:buffer_lines(staged)
+  local fileformat = vim.bo[self.bufnr].fileformat
+  local untracked = self.git_obj.object_name == nil
+  local filter = self.compare_filter
+  if staged then
+    filter = self.compare_filter_head
   end
 
-  local fileformat = vim.bo[self.bufnr].fileformat
-  local mode = self.git_obj.normalize_crlf
+  -- Restore the line endings removed for display in a revision view.
+  local format = vim.b[self.bufnr].gitsigns_revision_format --[[@as Gitsigns.RevisionFormat?]]
+  if format and format.buffer == fileformat then
+    if not format.filter then
+      return util.buf_lines(self.bufnr, false, format.text, untracked), format.text
+    end
+    fileformat = format.text
+  end
 
-  -- Fugitive's Unix buffers expose stored CR bytes as content.
+  local mode = self.git_obj.normalize_crlf
+  local line_format = fileformat == 'dos' and 'dos' or 'unix'
+
+  -- Keep checkout line endings for the clean filter. Fugitive's Unix buffers
+  -- also expose stored CR bytes as content.
   if
     self.file_mode
+    or filter
     or not mode
     or (fileformat ~= 'dos' and vim.startswith(api.nvim_buf_get_name(self.bufnr), 'fugitive://'))
   then
-    local lines = util.buf_lines(self.bufnr)
+    local lines = util.buf_lines(self.bufnr, false, line_format, untracked)
     return lines, fileformat
   end
 
-  local encoded, lines = util.buf_lines(self.bufnr, true)
+  local encoded, lines = util.buf_lines(self.bufnr, true, line_format, untracked)
   local encoding = vim.bo[self.bufnr].fileencoding
   if require('gitsigns.git').should_normalize_crlf(encoded, lines, encoding, mode) then
     -- A CR on the last line is content when the file has no final newline.
@@ -120,6 +133,7 @@ function CacheEntry:compare_fileformat(text)
   -- when every line ends in CR. Multibyte endings are not converted by Git.
   if
     not self.file_mode
+    and not self.compare_filter
     and self.git_obj.normalize_crlf == 'text'
     and util.iconv('\r\n', 'utf-8', self.git_obj.encoding) == '\r\n'
   then
@@ -176,7 +190,6 @@ local sleep = async.wrap(2, function(duration, cb)
 end)
 
 --- @async
---- @private
 --- @param staged? boolean
 --- @return boolean ready, string? err
 function CacheEntry:wait_for_hunks(staged)
@@ -203,6 +216,65 @@ function CacheEntry:wait_for_hunks(staged)
   end
 
   return false, 'Timed out waiting for hunks'
+end
+
+--- @async
+--- @param hunks Gitsigns.Hunk.Hunk[]
+--- @return string? err
+function CacheEntry:stage_filtered_hunks(hunks)
+  local git_obj = self.git_obj
+  local text = self.compare_text
+  if
+    self.file_mode
+    or git_obj.revision
+    or git_obj.has_conflicts
+    or not git_obj.object_name
+    or not text
+  then
+    return 'Filtered hunk staging requires an existing index comparison'
+  end
+
+  local repo = git_obj.repo
+  local relpath = assert(git_obj.relpath)
+  local encoding = git_obj.encoding ~= '' and git_obj.encoding or 'utf-8'
+
+  --- @param lines string[]
+  --- @return string[]
+  local function encode(lines)
+    return vim.split(util.iconv(table.concat(lines, '\n'), 'utf-8', encoding), '\n')
+  end
+
+  local base_object, base_err = repo:hash_object(relpath, encode(text))
+  if not base_object then
+    return base_err
+  end
+
+  local candidate = require('gitsigns.hunks').apply_to_text(text, hunks)
+  local staged_object, stage_err = repo:hash_object(relpath, encode(candidate))
+  if not staged_object then
+    return stage_err
+  end
+
+  -- The cleaned comparison must still describe the index we are replacing.
+  local current, index_err = repo:ls_files(git_obj.file)
+  if index_err then
+    return index_err
+  end
+
+  if
+    not current
+    or current.has_conflicts
+    or current.object_name ~= base_object
+    or current.mode_bits ~= git_obj.mode_bits
+  then
+    return 'Index changed; refresh before staging'
+  end
+
+  if M.cache[self.bufnr] ~= self or not api.nvim_buf_is_valid(self.bufnr) then
+    return 'Buffer is no longer attached'
+  end
+
+  return git_obj:stage_blob(staged_object)
 end
 
 -- If a file contains has up to this amount of lines, then
@@ -277,6 +349,22 @@ end
 --- @param opts? Gitsigns.BlameOpts
 --- @return Gitsigns.BlameInfo? info, string? err
 function CacheEntry:get_blame(lnum, opts)
+  -- Comparison loading resolves filter state. This is cheap once hunks exist,
+  -- and avoids querying Git attributes on every current-line blame request.
+  if not self.compare_filter and not self.compare_filter_head then
+    local ready, err = self:wait_for_hunks()
+    if not ready then
+      return nil, err
+    end
+  end
+
+  -- Check before returning cached blame or synthesizing uncommitted entries.
+  if self.compare_filter or self.compare_filter_head then
+    self.blame = nil
+    self.commits = nil
+    return nil, 'Blame is not supported for files with Git filters'
+  end
+
   local blame = self.blame
 
   local blame_valid = true
@@ -289,12 +377,8 @@ function CacheEntry:get_blame(lnum, opts)
   else
     blame_valid = self:blame_valid(lnum)
   end
-  if not blame or not blame_valid then
-    local ready, err = self:wait_for_hunks()
-    if not ready then
-      return nil, err
-    end
 
+  if not blame or not blame_valid then
     blame = blame or { entries = {} }
     local Hunks = require('gitsigns.hunks')
     local has_blameable_line = true
@@ -308,6 +392,7 @@ function CacheEntry:get_blame(lnum, opts)
         end
       end
     end
+
     if lnum and not has_blameable_line then
       --- Bypass running blame (which can be expensive) if we know lnum is in a hunk
       local Blame = require('gitsigns.git.blame')
@@ -367,11 +452,11 @@ end
 --- @async
 --- @param greedy? boolean
 --- @param staged? boolean
+--- @param full? boolean Include all hunks when mapping a staged range.
 --- @return Gitsigns.Hunk.Hunk[]?
-function CacheEntry:get_hunks(greedy, staged)
-  if greedy and config.diff_opts.linematch then
-    -- Re-run the diff without linematch
-    local buftext = self:buffer_lines()
+function CacheEntry:get_hunks(greedy, staged, full)
+  if full or (greedy and config.diff_opts.linematch) then
+    local buftext = self:buffer_lines(staged)
     local text --- @type string[]?
     if staged then
       text = self.compare_text_head
@@ -382,7 +467,7 @@ function CacheEntry:get_hunks(greedy, staged)
       return
     end
     local run_diff = require('gitsigns.diff')
-    local hunks = run_diff(text, buftext, false)
+    local hunks = run_diff(text, buftext, not greedy)
     if not self:schedule() then
       return
     end
@@ -411,11 +496,23 @@ function CacheEntry:get_cursor_hunk(hunks)
   return Hunks.find_hunk(lnum, hunks, api.nvim_buf_line_count(self.bufnr))
 end
 
+--- @param node Gitsigns.Hunk.Node
+--- @param text string[]
+--- @param first integer
+--- @param last integer
+local function set_hunk_lines(node, text, first, last)
+  node.lines = vim.list_slice(text, first, last)
+  if node.count > 0 and last >= #text and text[#text] ~= '' then
+    node.no_nl_at_eof = true
+  end
+end
+
 --- @async
 --- @param range? [integer,integer]
 --- @param greedy? boolean
 --- @param staged? boolean
---- @return Gitsigns.Hunk.Hunk?
+--- @return Gitsigns.Hunk.Hunk? hunk
+--- @return string? err
 function CacheEntry:get_hunk(range, greedy, staged)
   local Hunks = require('gitsigns.hunks')
 
@@ -423,10 +520,25 @@ function CacheEntry:get_hunk(range, greedy, staged)
     return
   end
 
-  local hunks = self:get_hunks(greedy, staged)
+  local compare_text = self.compare_text
+  local compare_text_head = self.compare_text_head
+  local hunks = self:get_hunks(greedy, staged, staged and range ~= nil)
+
+  -- A fresh comparison can arrive while the greedy diff runs.
+  if
+    self.compare_text ~= compare_text or (staged and self.compare_text_head ~= compare_text_head)
+  then
+    return nil, 'Comparison changed while preparing hunks'
+  end
 
   if not range then
     return (self:get_cursor_hunk(hunks))
+  end
+
+  local buftext = self:buffer_lines()
+  if #buftext == 1 and buftext[1] == '' then
+    -- The sole visible row is a placeholder for the deletion.
+    return hunks and hunks[1]
   end
 
   table.sort(range)
@@ -436,43 +548,25 @@ function CacheEntry:get_hunk(range, greedy, staged)
     return
   end
 
-  local compare_text = assert(self.compare_text)
-
+  local before = assert(compare_text)
+  local after = buftext
+  local added_top, added_bot = top, bot
   if staged then
-    local staged_top, staged_bot = top, bot
+    after = before
+    before = assert(compare_text_head)
     for _, h in ipairs(assert(self.hunks)) do
       if top > h.vend then
-        staged_top = staged_top - (h.added.count - h.removed.count)
+        added_top = added_top - (h.added.count - h.removed.count)
       end
       if bot > h.vend then
-        staged_bot = staged_bot - (h.added.count - h.removed.count)
+        added_bot = added_bot - (h.added.count - h.removed.count)
       end
     end
-
-    hunk.added.lines = vim.list_slice(compare_text, staged_top, staged_bot)
-    hunk.removed.lines = vim.list_slice(
-      assert(self.compare_text_head),
-      hunk.removed.start,
-      hunk.removed.start + hunk.removed.count - 1
-    )
-  else
-    local buftext = self:buffer_lines()
-    hunk.added.lines = vim.list_slice(buftext, top, bot)
-    hunk.removed.lines =
-      vim.list_slice(compare_text, hunk.removed.start, hunk.removed.start + hunk.removed.count - 1)
-
-    -- Partial hunks still need EOF markers to preserve a final literal CR.
-    if bot >= #buftext and buftext[#buftext] ~= '' then
-      hunk.added.no_nl_at_eof = true
-    end
-    if
-      hunk.removed.count > 0
-      and hunk.removed.start + hunk.removed.count > #compare_text
-      and compare_text[#compare_text] ~= ''
-    then
-      hunk.removed.no_nl_at_eof = true
-    end
   end
+
+  set_hunk_lines(hunk.added, after, added_top, added_bot)
+  local removed = hunk.removed
+  set_hunk_lines(removed, before, removed.start, removed.start + removed.count - 1)
   return hunk
 end
 

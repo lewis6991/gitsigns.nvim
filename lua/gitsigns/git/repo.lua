@@ -404,6 +404,7 @@ end
 --- @param attr string
 --- @param files string[]
 --- @return table<string,'set'|'unset'|'unspecified'|string>
+--- @return string? err
 function M:check_attr(attr, files)
   local ret = {} --- @type table<string,'set'|'unset'|'unspecified'|string>
 
@@ -415,7 +416,15 @@ function M:check_attr(attr, files)
     ret[f] = 'unspecified'
   end
 
-  local output = self:command({ 'check-attr', attr, '--stdin' }, { stdin = files })
+  local output, err, code = self:command(
+    { 'check-attr', attr, '--stdin' },
+    { stdin = files, ignore_error = true }
+  )
+
+  if code ~= 0 then
+    return ret, err or 'Unable to read Git attributes'
+  end
+
   local sep = ': ' .. attr .. ': '
 
   for _, line in ipairs(output) do
@@ -431,20 +440,108 @@ function M:check_attr(attr, files)
 end
 
 --- @async
---- Get version of file in the index, return array lines
---- @param object string
+--- @param relpath string
+--- @return string? driver, string? err
+--- @return table<string,boolean>? commands
+function M:get_filter(relpath)
+  local attrs, attr_err = self:check_attr('filter', { relpath })
+  if attr_err then
+    return nil, attr_err
+  end
+
+  local driver = attrs[relpath]
+  if not driver or driver == 'set' or driver == 'unset' or driver == 'unspecified' then
+    return
+  end
+
+  local output, err, code = self:command(
+    { 'config', '--get-regexp', '^filter\\..*\\.(clean|smudge|process)$' },
+    { ignore_error = true }
+  )
+  if code > 1 then
+    return driver, err or 'Unable to read Git filter configuration'
+  end
+
+  local commands = {} --- @type table<string,boolean>
+  for _, line in ipairs(output) do
+    for _, kind in ipairs({ 'clean', 'smudge', 'process' }) do
+      local prefix = 'filter.' .. driver .. '.' .. kind .. ' '
+      if vim.startswith(line, prefix) and #line > #prefix then
+        commands[kind] = true
+      end
+    end
+  end
+  if next(commands) then
+    return driver, nil, commands
+  end
+end
+
+--- @async
+--- @param self Gitsigns.Repo
+--- @param cmd string[]
 --- @param encoding? string
---- @return string[] stdout, string? stderr
-function M:get_show_text(object, encoding)
-  local stdout, stderr = self:command({ 'show', object }, { text = false, ignore_error = true })
+--- @return string[] stdout, string? stderr, integer code
+--- @return string[] encoded Original bytes before decoding.
+local function read_text(self, cmd, encoding)
+  local encoded, stderr, code = self:command(cmd, { text = false, ignore_error = true })
+  local stdout = encoded
 
   if encoding and encoding ~= '' and encoding ~= 'utf-8' then
     -- Decode line endings with the text before splitting into UTF-8 lines.
-    local text = util.iconv(table.concat(stdout, '\n'), encoding, 'utf-8')
+    local text = util.iconv(table.concat(encoded, '\n'), encoding, 'utf-8')
     stdout = vim.split(text, '\n')
   end
 
-  return stdout, stderr
+  return stdout, stderr, code, encoded
+end
+
+--- @async
+--- Read stored content without applying checkout filters.
+--- @param object string
+--- @param encoding? string
+--- @return string[] stdout, string? stderr, integer code
+--- @return string[] encoded Original bytes before decoding.
+function M:get_blob_text(object, encoding)
+  return read_text(self, { 'show', object }, encoding)
+end
+
+--- @async
+--- Read content using the configured checkout filter for this path.
+--- @param object string
+--- @param relpath string
+--- @param encoding? string
+--- @return string[] stdout, string? stderr, string? filter
+--- @return string[] encoded Original bytes before decoding.
+function M:get_file_text(object, relpath, encoding)
+  local filter, err, commands = self:get_filter(relpath)
+  if err then
+    return {}, err, filter, {}
+  end
+
+  local stdout, stderr, code, encoded
+  if filter then
+    -- A clean-only driver has no checkout conversion to require.
+    local required = commands and (commands.smudge or commands.process)
+    local cmd = util.flatten({
+      required and { '-c', 'filter.' .. filter .. '.required=true' },
+      'cat-file',
+      '--filters',
+      '--path=' .. relpath,
+      object,
+    })
+    stdout, stderr, code, encoded = read_text(self, cmd, encoding)
+  else
+    stdout, stderr, code, encoded = self:get_blob_text(object, encoding)
+  end
+
+  if filter then
+    if code ~= 0 then
+      return {}, stderr or 'Unable to read filtered content for ' .. relpath, filter, encoded
+    end
+    stderr = nil
+  end
+
+  return stdout, stderr, filter, encoded
 end
 
 --- @async
@@ -453,9 +550,12 @@ end
 --- @param revision string
 --- @param relpath string
 --- @param encoding? string
---- @return string[] stdout, string? stderr
-function M:get_show_text_at_revision(revision, relpath, encoding)
-  local stdout, stderr = self:get_show_text(revision .. ':' .. relpath, encoding)
+--- @param missing_as_empty? boolean Use empty text when the object cannot be resolved.
+--- @return string[] stdout, string? stderr, string? filter
+--- @return string[] encoded Original bytes before decoding.
+function M:get_revision_text(revision, relpath, encoding, missing_as_empty)
+  local object = revision .. ':' .. relpath
+  local stdout, stderr, filter, encoded = self:get_file_text(object, relpath, encoding)
 
   if
     stderr
@@ -469,11 +569,23 @@ function M:get_show_text_at_revision(revision, relpath, encoding)
       or self:log_rename_status(revision, relpath)
     if old_path then
       log.dprintf('found rename %s -> %s', old_path, relpath)
-      stdout, stderr = self:get_show_text(revision .. ':' .. old_path, encoding)
+      object = revision .. ':' .. old_path
+      stdout, stderr, filter, encoded = self:get_file_text(object, old_path, encoding)
     end
   end
 
-  return stdout, stderr
+  if stderr and missing_as_empty then
+    -- A filter can write its own errors to stderr. Verify the object directly.
+    local _, _, code = self:command(
+      { 'rev-parse', '--verify', '--quiet', '--end-of-options', object },
+      { ignore_error = true }
+    )
+    if code == 1 then
+      return { '' }, nil, filter, { '' }
+    end
+  end
+
+  return stdout, stderr, filter, encoded
 end
 
 --- @async
@@ -953,28 +1065,57 @@ end
 --- @param object string
 --- @param path string
 --- @param add? boolean
+--- @return string? err
 function M:update_index(mode_bits, object, path, add)
-  self:command(util.flatten({
-    'update-index',
-    add and '--add',
-    '--cacheinfo',
-    ('%s,%s,%s'):format(mode_bits, object, path),
-  }))
+  local _, err, code = self:command(
+    util.flatten({
+      'update-index',
+      add and '--add',
+      '--cacheinfo',
+      ('%s,%s,%s'):format(mode_bits, object, path),
+    }),
+    { ignore_error = true }
+  )
+  if code ~= 0 then
+    return err or 'Unable to update the index'
+  end
 end
 
 --- @async
 --- @param path? string Apply clean filters for this path when given.
 --- @param lines string[]
---- @return string
+--- @return string? object, string? err
 function M:hash_object(path, lines)
   -- Concatenate the lines into a single string to ensure EOL
   -- is respected
   local text = table.concat(lines, '\n')
-  local res = self:command(
-    util.flatten({ 'hash-object', '-w', path and { '--path', path }, '--stdin' }),
-    { stdin = text }
-  )[1]
-  return assert(res)
+  local filter, err, commands
+  if path then
+    filter, err, commands = self:get_filter(path)
+    if err then
+      return nil, err
+    end
+  end
+
+  -- Require clean to succeed, while allowing ordinary line-ending warnings.
+  local required = commands and (commands.clean or commands.process)
+
+  local stdout, stderr, code = self:command(
+    util.flatten({
+      filter and required and { '-c', 'filter.' .. filter .. '.required=true' },
+      'hash-object',
+      '-w',
+      path and { '--path', path },
+      '--stdin',
+    }),
+    { stdin = text, ignore_error = true }
+  )
+
+  if code ~= 0 or not stdout[1] then
+    return nil, stderr or 'Unable to hash file content'
+  end
+
+  return stdout[1]
 end
 
 --- @param line string?

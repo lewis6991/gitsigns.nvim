@@ -573,16 +573,16 @@ describe('diff panel', function()
 
     exec_lua(function(snapshot_oid)
       local Repo = require('gitsigns.git.repo')
-      local read = Repo.get_show_text
-      Repo.get_show_text = function(self, object, ...)
+      local read = Repo.get_file_text
+      Repo.get_file_text = function(self, object, relpath, ...)
         -- Pause the panel's blob read. Sign updates also read the blob with an encoding.
         if object == snapshot_oid and select('#', ...) == 0 then
-          Repo.get_show_text = read
+          Repo.get_file_text = read
           require('gitsigns.async').await(1, function(resume)
             _G.resume_snapshot = resume
           end)
         end
-        return read(self, object, ...)
+        return read(self, object, relpath, ...)
       end
     end, oid)
 
@@ -1238,13 +1238,13 @@ describe('diff panel', function()
     helpers.write_to_file(helpers.test_file, working)
     exec_lua(function(oid)
       local Repo = require('gitsigns.git.repo')
-      local read = Repo.get_show_text
-      Repo.get_show_text = function(self, object, ...)
+      local read = Repo.get_file_text
+      Repo.get_file_text = function(self, object, relpath, ...)
         if object == oid and select('#', ...) == 0 then
-          Repo.get_show_text = read
+          Repo.get_file_text = read
           return {}, 'Index snapshot read failed'
         end
-        return read(self, object, ...)
+        return read(self, object, relpath, ...)
       end
     end, git_output('rev-parse', ':dummy.txt')[1])
 
@@ -2686,9 +2686,9 @@ describe('diff panel', function()
     open_commit('HEAD')
     exec_lua(function()
       local Repo = require('gitsigns.git.repo')
-      local read = Repo.get_show_text
-      Repo.get_show_text = function(self, object, encoding)
-        Repo.get_show_text = read
+      local read = Repo.get_blob_text
+      Repo.get_blob_text = function(self, object, encoding)
+        Repo.get_blob_text = read
         require('gitsigns.async').await(1, function(resume)
           _G.resume_read = resume
         end)

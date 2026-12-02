@@ -19,6 +19,7 @@ local pending_reads = {} --- @type table<string, Gitsigns.async.Event>
 --- @class (exact) Gitsigns.RevisionFormat
 --- @field buffer string Buffer 'fileformat' when the revision was read.
 --- @field text 'unix'|'dos' Line endings removed for display and restored for writes.
+--- @field filter? string Checkout filter used to populate this view.
 
 --- Set the full revision text after it has been decoded to UTF-8.
 --- @param bufnr integer
@@ -79,8 +80,9 @@ end
 --- @param text string[]
 --- @param bcache? Gitsigns.CacheEntry
 --- @param relpath? string
+--- @param filter? string
 --- @return 'unix'|'dos' text_format
-local function populate_revision(bufnr, text, bcache, relpath)
+local function populate_revision(bufnr, text, bcache, relpath, filter)
   local bo = vim.bo[bufnr]
   local modifiable = bo.modifiable
   local same_file = bcache and relpath == bcache.git_obj.relpath
@@ -91,9 +93,9 @@ local function populate_revision(bufnr, text, bcache, relpath)
   local text_format --- @type 'unix'|'dos'
   if bcache then
     -- Keep mixed endings and literal CR so editable index buffers can restore their bytes.
-    local dos = bo.fileformat == 'dos'
+    local dos = (filter or bo.fileformat == 'dos')
       and util.is_dos(text)
-      and (not same_file or bcache:compare_fileformat(text) == 'dos')
+      and (filter or not same_file or bcache:compare_fileformat(text) == 'dos')
     text_format = dos and 'dos' or 'unix'
     set_revision_text(bufnr, text, bcache.git_obj.encoding, text_format)
   else
@@ -121,22 +123,22 @@ end
 --- @param bufnr integer?
 local function bufread(repo, dbufnr, base, relpath, bufnr)
   local bcache = bufnr and cache[bufnr]
-  local index = base == ':0'
-  base = util.norm_base(base)
-
-  -- Reuse the attached buffer's comparison text when it describes this revision.
   local text --- @type string[]
-  if bcache and base == bcache.git_obj.revision and relpath == bcache.git_obj.relpath then
-    text = assert(bcache.compare_text)
+  local filter --- @type string?
+  local compare_text = bcache and not bcache.file_mode and bcache.compare_text
+
+  if
+    bcache
+    and base == bcache.git_obj.revision
+    and relpath == bcache.git_obj.relpath
+    and compare_text
+  then
+    text = compare_text
+    filter = bcache.compare_filter
   else
     local err
-    if index then
-      text, err = repo:get_show_text(':0:' .. relpath, bcache and bcache.git_obj.encoding)
-    elseif bcache then
-      text, err = bcache.git_obj:get_show_text(base, relpath)
-    else
-      text, err = repo:get_show_text(assert(base) .. ':' .. relpath)
-    end
+    text, err, filter =
+      repo:get_revision_text(base or ':0', relpath, bcache and bcache.git_obj.encoding)
     if err then
       error(err, 2)
     end
@@ -146,10 +148,11 @@ local function bufread(repo, dbufnr, base, relpath, bufnr)
     end
   end
 
-  local text_format = populate_revision(dbufnr, text, bcache, relpath)
+  local text_format = populate_revision(dbufnr, text, bcache, relpath, filter)
   vim.b[dbufnr].gitsigns_revision_format = {
     buffer = vim.bo[dbufnr].fileformat,
     text = text_format,
+    filter = filter,
   }
   vim.bo[dbufnr].filetype = vim.filetype.match({ buf = dbufnr })
   Status.update(dbufnr, { head = base })
@@ -167,8 +170,7 @@ end
 --- @async
 --- @param bufnr integer
 --- @param dbufnr integer
---- @param base string?
-local function bufwrite(bufnr, dbufnr, base)
+local function bufwrite(bufnr, dbufnr)
   -- The source can be a historical buffer that was wiped when the index opened.
   if
     not cache[bufnr]
@@ -176,28 +178,34 @@ local function bufwrite(bufnr, dbufnr, base)
   then
     bufnr = dbufnr
   end
+
   local bcache = assert(cache[bufnr])
+  local repo = bcache.git_obj.repo
+  local relpath = assert(bcache.git_obj.relpath)
   local format = vim.b[dbufnr].gitsigns_revision_format --[[@as Gitsigns.RevisionFormat]]
+  local filter, err = repo:get_filter(relpath)
+  if err or filter ~= format.filter then
+    message.error('%s', err or 'Git filter changed; reload the index buffer before writing')
+    return
+  end
+
   -- An explicit format change uses Git's normal conversion rules when written.
   local fileformat = format.buffer == vim.bo[dbufnr].fileformat and format.text or nil
   local contents = util.buf_lines(dbufnr, true, fileformat)
-  base = util.norm_base(base)
-  bcache.git_obj:lock(function()
-    bcache.git_obj:stage_lines(contents, fileformat == nil)
-    bcache.git_obj:refresh()
+  local write_err = repo:lock(function()
+    return bcache.git_obj:stage_lines(contents, filter ~= nil or fileformat == nil)
   end)
-  async.schedule()
-  if not api.nvim_buf_is_valid(bufnr) then
+
+  if write_err then
+    message.error('%s', write_err)
     return
   end
-  vim.bo[dbufnr].modified = false
-  -- If diff buffer base matches the git_obj revision then also update the
-  -- signs.
-  if base == bcache.git_obj.revision then
-    -- Read the stored blob, since Git may have converted the written bytes.
-    bcache:invalidate(true)
-    manager.update(bufnr)
+
+  async.schedule()
+  if api.nvim_buf_is_valid(dbufnr) then
+    vim.bo[dbufnr].modified = false
   end
+  manager.refresh_file(repo, relpath)
 end
 
 --- @async
@@ -211,10 +219,9 @@ end
 --- @return boolean? created Whether a new buffer was created.
 --- @return boolean? loaded Whether the buffer was already loaded.
 function M.create_revision_buf(repo, base, relpath, bufnr)
-  base = base == ':0' and base or util.norm_base(base)
+  base = util.norm_base(base or (bufnr and assert(cache[bufnr]).git_obj.revision))
 
-  local name_base = base or (bufnr and assert(cache[bufnr]).git_obj.revision) or ':0'
-  local bufname = ('gitsigns://%s//%s:%s'):format(repo.gitdir, name_base, relpath)
+  local bufname = ('gitsigns://%s//%s:%s'):format(repo.gitdir, base or ':0', relpath)
 
   -- Neovim marks a new scratch buffer loaded before its Git read finishes.
   while pending_reads[bufname] do
@@ -283,7 +290,7 @@ function M.create_revision_buf(repo, base, relpath, bufnr)
       group = 'gitsigns',
       buffer = dbuf,
       callback = function()
-        async.run(bufwrite, bufnr, dbuf, base):raise_on_error()
+        async.run(bufwrite, bufnr, dbuf):raise_on_error()
       end,
     })
   else
@@ -310,14 +317,14 @@ function M.create_snapshot_buf(repo, oid, relpath)
   end
 
   -- Read before publishing a buffer. Another panel may finish the same read first.
-  local text, err = repo:get_show_text(oid)
+  local text, err = repo:get_file_text(oid, relpath)
   async.schedule()
   buf = find_buffer(name)
   if buf and api.nvim_buf_is_loaded(buf) then
     return buf, false, true
   end
   if err then
-    message.error(err)
+    message.error('%s', err)
     return
   end
 

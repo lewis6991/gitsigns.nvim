@@ -4,6 +4,7 @@ local git = require('gitsigns.git')
 local run_diff = require('gitsigns.diff')
 local config = require('gitsigns.config').config
 local util = require('gitsigns.util')
+local errors = require('gitsigns.git.errors')
 
 local uv = vim.uv
 
@@ -93,15 +94,29 @@ local function buildqflist(target)
             obj = ':0:' .. f
           end
           if changed_file.deleted or (stat and stat.type == 'file') then
-            local a, stderr = r:get_show_text(obj)
+            local path = (config.base and config.base ~= ':0' and changed_file.oldpath) or f
+            local a, stderr, filter = r:get_file_text(obj, path)
+
             if stderr and changed_file.deleted and (not config.base or config.base == ':0') then
-              a = r:get_show_text('HEAD:' .. (changed_file.oldpath or f))
+              path = changed_file.oldpath or f
+              a, stderr, filter = r:get_file_text('HEAD:' .. path, path)
             end
-            local b = changed_file.deleted and {} or util.file_lines(f_abs)
-            local hunks = run_diff(a, b)
-            -- Threaded diff can resume in a fast event before the next Git command.
-            async.schedule()
-            hunks_to_qflist(f_abs, hunks, qflist)
+
+            if
+              filter
+              and stderr
+              and not stderr:match(errors.e.path_does_not_exist)
+              and not stderr:match(errors.e.path_exist_on_disk_but_not_in)
+              and not stderr:match('fatal: path .* not in the index')
+            then
+              require('gitsigns.message').error('%s', stderr)
+            else
+              local b = changed_file.deleted and {} or util.file_lines(f_abs)
+              local hunks = run_diff(a, b)
+              -- Threaded diff can resume in a fast event before the next Git command.
+              async.schedule()
+              hunks_to_qflist(f_abs, hunks, qflist)
+            end
           end
         end
       end

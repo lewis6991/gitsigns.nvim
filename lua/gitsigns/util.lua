@@ -141,9 +141,10 @@ end
 --- @param bufnr integer
 --- @param encode? boolean Use 'fileencoding' for the text, line endings and any BOM.
 --- @param fileformat? 'unix'|'dos' Override the buffer's line endings.
+--- @param empty_as_line? boolean Include the placeholder line to mark an untracked file.
 --- @return string[] UTF-8 by default; file-encoded bytes when encode is true.
 --- @return string[] utf8_text UTF-8 comparison text.
-function M.buf_lines(bufnr, encode, fileformat)
+function M.buf_lines(bufnr, encode, fileformat, empty_as_line)
   -- nvim_buf_get_lines strips carriage returns if fileformat==dos
   local buftext = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
 
@@ -155,7 +156,15 @@ function M.buf_lines(bufnr, encode, fileformat)
     end
   end
 
-  if vim.bo[bufnr].endofline then
+  local eol = vim.bo[bufnr].endofline
+  if eol and not empty_as_line and #buftext == 1 and buftext[1] == '' then
+    -- Neovim exposes a placeholder line for a zero-byte buffer.
+    eol = vim.api.nvim_buf_call(bufnr, function()
+      return vim.fn.wordcount().bytes > 0
+    end)
+  end
+
+  if eol then
     -- Add CR to the last line
     if dos then
       buftext[#buftext] = buftext[#buftext] .. '\r'

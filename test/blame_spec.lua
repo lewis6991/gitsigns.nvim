@@ -99,15 +99,15 @@ describe('blame', function()
 
     exec_lua(function()
       local bcache = assert(require('gitsigns.cache').cache[vim.api.nvim_get_current_buf()])
-      local get_show_text = bcache.git_obj.get_show_text
+      local get_compare_text = bcache.git_obj.get_compare_text
 
       -- Hold one comparison read until the test releases it.
-      bcache.git_obj.get_show_text = function(self, ...)
-        self.get_show_text = get_show_text
+      bcache.git_obj.get_compare_text = function(self, ...)
+        self.get_compare_text = get_compare_text
         require('gitsigns.async').await(1, function(cb)
           _G.complete_comparison = cb
         end)
-        return get_show_text(self, ...)
+        return get_compare_text(self, ...)
       end
 
       _G.blame_messages = {}

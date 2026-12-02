@@ -207,6 +207,17 @@ function M.git(...)
   system(vim.list_extend({ 'git', '-C', M.scratch }, args))
 end
 
+--- Read the index without converting its line endings.
+--- @param relpath string
+--- @return string
+function M.index_text(relpath)
+  return M.exec_lua(function(dir, path)
+    local result = vim.system({ 'git', '-C', dir, 'show', ':' .. path }, { text = false }):wait()
+    assert(result.code == 0, result.stderr)
+    return result.stdout
+  end, M.scratch, relpath)
+end
+
 --- @param cmd string[]
 --- @param errmsg string
 local function system_ok(cmd, errmsg)
