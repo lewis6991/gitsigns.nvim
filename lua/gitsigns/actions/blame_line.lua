@@ -26,8 +26,8 @@ local api = vim.api
 --- @param info Gitsigns.BlameInfoPublic
 --- @return Gitsigns.BlameHunkPreview
 local function get_blame_hunk(repo, info)
-  local removed_source = repo:get_show_text(info.previous_sha .. ':' .. info.previous_filename)
-  local added_source = repo:get_show_text(info.sha .. ':' .. info.filename)
+  local removed_source = repo:get_blob_text(info.previous_sha .. ':' .. info.previous_filename)
+  local added_source = repo:get_blob_text(info.sha .. ':' .. info.filename)
   local hunks = run_diff(removed_source, added_source, false)
   local hunk, i = Hunks.find_hunk(info.orig_lnum, hunks)
   if hunk and i then

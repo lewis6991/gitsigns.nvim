@@ -104,11 +104,7 @@ end
 local function refresh(self, revision)
   local info, err = self.repo:file_info(self.file, revision)
 
-  if err then
-    log.eprint(err)
-  end
-
-  if not info then
+  if err or not info then
     return err
   end
 
@@ -159,28 +155,37 @@ function Obj:from_tree()
   return Repo.from_tree(self.revision)
 end
 
+--- Read text for a comparison. A missing base is treated as an empty file.
 --- @async
 --- @param revision? string
 --- @param relpath? string
---- @return string[] stdout, string? stderr
-function Obj:get_show_text(revision, relpath)
+--- @return string[] stdout, string? stderr, string? filter
+function Obj:get_compare_text(revision, relpath)
   relpath = relpath or self.relpath
   if revision and not relpath then
     log.dprint('no relpath')
     return {}
   end
 
-  if revision then
-    --- @cast relpath -?
-    return self.repo:get_show_text_at_revision(revision, relpath, self.encoding)
-  end
-
-  if self.object_missing or not self.object_name then
+  if not revision and (self.object_missing or not self.object_name) then
     log.dprint('no base object')
-    return { '' }
+    local filter, err
+    if relpath then
+      filter, err = self.repo:get_filter(relpath)
+    end
+    return { '' }, err, filter
   end
 
-  return self.repo:get_show_text(self.object_name, self.encoding)
+  assert(relpath)
+  local repo = self.repo
+  local stdout, stderr, filter
+  if revision then
+    stdout, stderr, filter = repo:get_revision_text(revision, relpath, self.encoding, true)
+  else
+    stdout, stderr, filter = repo:get_file_text(assert(self.object_name), relpath, self.encoding)
+  end
+
+  return stdout, stderr, filter
 end
 
 --- @param file string
@@ -277,6 +282,7 @@ end
 
 --- @async
 --- @private
+--- @return string? err
 function Obj:ensure_file_in_index()
   if self.object_name and not self.has_conflicts then
     return
@@ -284,55 +290,83 @@ function Obj:ensure_file_in_index()
 
   if not self.object_name then
     -- If there is no object_name then it is not yet in the index so add it
-    self.repo:command({ 'add', '--intent-to-add', '--', assert(self.relpath) })
+    local _, err, code = self.repo:command(
+      { 'add', '--intent-to-add', '--', assert(self.relpath) },
+      { ignore_error = true }
+    )
+    if code ~= 0 then
+      return err or 'Unable to add the file to the index'
+    end
   else
     -- Update the index with the common ancestor (stage 1) which is what bcache
     -- stores
-    self.repo:update_index(self.mode_bits, self.object_name, assert(self.relpath), true)
+    local err = self.repo:update_index(self.mode_bits, self.object_name, assert(self.relpath), true)
+    if err then
+      return err
+    end
   end
 
-  self:refresh()
+  return self:refresh()
+end
+
+--- @async
+--- Store a prepared blob in the index.
+--- @param object string
+--- @return string? err
+function Obj:stage_blob(object)
+  local err = self.repo:update_index(self.mode_bits, object, assert(self.relpath))
+  if err then
+    return err
+  end
+  autocmd_changed(self.file)
 end
 
 --- @async
 --- Store file-encoded text in the index.
 --- @param lines string[]
 --- @param apply_filters? boolean Apply Git's clean filters and line-ending conversion.
+--- @return string? err
 function Obj:stage_lines(lines, apply_filters)
   local relpath = assert(self.relpath)
-  local new_object = self.repo:hash_object(apply_filters and relpath or nil, lines)
-  self.repo:update_index(self.mode_bits, new_object, relpath)
-  autocmd_changed(self.file)
+  local new_object, err = self.repo:hash_object(apply_filters and relpath or nil, lines)
+  if not new_object then
+    return err
+  end
+  return self:stage_blob(new_object)
 end
 
 local sleep = async.wrap(2, function(duration, cb)
   vim.defer_fn(cb, duration)
 end)
 
+--- Stage hunks expressed in Git's stored index text.
+--- Callers must convert or reject hunks derived from filtered checkout text.
 --- @async
 --- @param hunks Gitsigns.Hunk.Hunk[]
 --- @param invert? boolean
 --- @return string? err
 function Obj:stage_hunks(hunks, invert)
-  self:ensure_file_in_index()
+  local ensure_err = self:ensure_file_in_index()
+  if ensure_err then
+    return ensure_err
+  end
 
   local relpath = assert(self.relpath)
   local patch = require('gitsigns.hunks').create_patch(relpath, hunks, self.mode_bits, invert)
 
-  local stat, err = pcall(function()
-    self.repo:command({
-      'apply',
-      '--whitespace=nowarn',
-      '--cached',
-      '--unidiff-zero',
-      '-',
-    }, {
-      stdin = patch,
-    })
-  end)
+  local _, err, code = self.repo:command({
+    'apply',
+    '--whitespace=nowarn',
+    '--cached',
+    '--unidiff-zero',
+    '-',
+  }, {
+    stdin = patch,
+    ignore_error = true,
+  })
 
-  if not stat then
-    return err
+  if code ~= 0 then
+    return err or 'Unable to stage hunks'
   end
 
   -- Staging operations cause IO of the git directory so wait some time

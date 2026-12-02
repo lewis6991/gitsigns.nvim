@@ -132,31 +132,45 @@ function M.patch_lines(hunk, removed_fileformat, added_fileformat)
   return lines
 end
 
+--- Apply hunks in diff order, using offsets into the original text.
 --- @param text string[]
---- @param hunk Gitsigns.Hunk.Hunk
---- @param reverse? boolean
+--- @param hunks Gitsigns.Hunk.Hunk[]
 --- @return string[]
-function M.apply_to_text(text, hunk, reverse)
-  local removed = reverse and hunk.added or hunk.removed
-  local added = reverse and hunk.removed or hunk.added
+function M.apply_to_text(text, hunks)
+  -- The trailing empty entry represents the final newline and has no hunk line number.
+  local text_eol = text[#text] == ''
+  local last_line = text_eol and #text - 1 or #text
 
-  local start = removed.start
-  if removed.count == 0 then
-    start = start + 1
+  local result = {} --- @type string[]
+  local result_eol = false
+  local next_line = 1
+
+  for _, hunk in ipairs(hunks) do
+    local removed, added = hunk.removed, hunk.added
+    local start = removed.count == 0 and removed.start + 1 or removed.start
+    local copy_end = min(start - 1, last_line)
+
+    if next_line <= copy_end then
+      vim.list_extend(result, text, next_line, copy_end)
+      result_eol = copy_end < last_line or text_eol
+    end
+    if added.count > 0 then
+      vim.list_extend(result, added.lines)
+      result_eol = not added.no_nl_at_eof
+    end
+
+    next_line = start + removed.count
   end
 
-  local new = {} --- @type string[]
-  if start > 1 then
-    vim.list_extend(new, vim.list_slice(text, 1, start - 1))
+  if next_line <= last_line then
+    vim.list_extend(result, text, next_line, last_line)
+    result_eol = text_eol
   end
-  if added.count > 0 then
-    vim.list_extend(new, added.lines)
+
+  if result_eol or #result == 0 then
+    result[#result + 1] = ''
   end
-  local tail_start = start + removed.count
-  if tail_start <= #text then
-    vim.list_extend(new, vim.list_slice(text, tail_start, #text))
-  end
-  return new
+  return result
 end
 
 local function tointeger(x)
@@ -344,42 +358,35 @@ function M.create_patch(relpath, hunks, mode_bits, invert)
   local offset = 0
 
   for _, process_hunk in ipairs(hunks) do
-    local start, pre_count, now_count =
-      process_hunk.removed.start, process_hunk.removed.count, process_hunk.added.count
-
+    local start = process_hunk.removed.start
     if process_hunk.type == 'add' then
       start = start + 1
     end
 
-    local pre_lines = process_hunk.removed.lines
-    local now_lines = process_hunk.added.lines
-
-    if invert then
-      pre_count, now_count = now_count, pre_count --- @type integer, integer
-      pre_lines, now_lines = now_lines, pre_lines --- @type string[], string[]
-    end
+    local before = invert and process_hunk.added or process_hunk.removed
+    local after = invert and process_hunk.removed or process_hunk.added
 
     table.insert(
       results,
-      ('@@ -%s,%s +%s,%s @@'):format(start, pre_count, start + offset, now_count)
+      ('@@ -%s,%s +%s,%s @@'):format(start, before.count, start + offset, after.count)
     )
-    for _, l in ipairs(pre_lines) do
+    for _, l in ipairs(before.lines) do
       results[#results + 1] = '-' .. l
     end
 
-    if process_hunk.removed.no_nl_at_eof then
+    if before.no_nl_at_eof then
       results[#results + 1] = '\\ No newline at end of file'
     end
 
-    for _, l in ipairs(now_lines) do
+    for _, l in ipairs(after.lines) do
       results[#results + 1] = '+' .. l
     end
 
-    if process_hunk.added.no_nl_at_eof then
+    if after.no_nl_at_eof then
       results[#results + 1] = '\\ No newline at end of file'
     end
 
-    offset = offset + (now_count - pre_count)
+    offset = offset + (after.count - before.count)
   end
 
   return results

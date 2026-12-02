@@ -260,19 +260,24 @@ end
 
 --- @async
 --- @param bufnr integer
-local function update(bufnr)
+local function update_diff(bufnr)
   local bcache = cache[bufnr]
-  if not bcache then
-    return
-  end
-
-  manager.update(bufnr)
-  if not bcache:schedule() then
+  if not bcache or not bcache:schedule() then
     return
   end
   if vim.wo.diff or require('gitsigns.unified').is_active(bufnr) then
     require('gitsigns.actions.diffthis').update(bufnr)
   end
+end
+
+--- @async
+--- @param bufnr integer
+local function update(bufnr)
+  if not cache[bufnr] then
+    return
+  end
+  manager.update(bufnr)
+  update_diff(bufnr)
 end
 
 --- @param params Gitsigns.CmdParams
@@ -310,41 +315,35 @@ function M.stage_hunk(range, opts, callback)
     return
   end
 
-  if not util.Path.exists(bcache.file) then
-    print('Error: Cannot stage lines. Please add the file to the working tree.')
-    return
-  end
-
   async_run(callback, function()
-    bcache.git_obj:lock(function()
-      local hunk = bcache:get_hunk(range, opts.greedy ~= false, false)
+    local tick = api.nvim_buf_get_changedtick(bufnr)
+    local hunk, prepare_err = bcache:get_hunk(range, opts.greedy ~= false, false)
+    local invert = hunk == nil
+    if invert and not prepare_err then
+      hunk, prepare_err = bcache:get_hunk(range, opts.greedy ~= false, true)
+    end
+    if prepare_err then
+      message.error('%s. Retry staging.', prepare_err)
+      return
+    end
 
-      local invert = false
-      if not hunk then
-        invert = true
-        hunk = bcache:get_hunk(range, opts.greedy ~= false, true)
-      end
+    if not hunk then
+      api.nvim_echo({ { 'No hunk to stage', 'WarningMsg' } }, false, {})
+      return
+    end
 
-      if not hunk then
-        api.nvim_echo({ { 'No hunk to stage', 'WarningMsg' } }, false, {})
-        return
-      end
+    -- Hunk preparation can yield and then read buffer lines again.
+    if not api.nvim_buf_is_valid(bufnr) or api.nvim_buf_get_changedtick(bufnr) ~= tick then
+      message.error('Buffer changed while preparing hunks; retry staging')
+      return
+    end
 
-      local err = bcache.git_obj:stage_hunks({ hunk }, invert)
-      if err then
-        message.error(err)
-        return
-      end
-
-      if bcache.compare_text then
-        bcache.compare_text = Hunks.apply_to_text(bcache.compare_text, hunk, invert)
-      end
-
-      table.insert(bcache.staged_diffs, hunk)
-    end)
-
-    bcache:invalidate()
-    update(bufnr)
+    local err = manager.stage_hunks(bcache, { hunk }, invert)
+    if err then
+      message.error('%s', err)
+      return
+    end
+    update_diff(bufnr)
   end)
 end
 
@@ -468,9 +467,14 @@ function M.undo_stage_hunk(callback)
         return
       end
 
+      if bcache.compare_filter or bcache.compare_filter_head then
+        message.error('Unstaging hunks is not supported for files with Git filters')
+        return
+      end
+
       local err = bcache.git_obj:stage_hunks({ hunk }, true)
       if err then
-        message.error(err)
+        message.error('%s', err)
         return
       end
       table.remove(bcache.staged_diffs)
@@ -495,35 +499,25 @@ function M.stage_buffer(callback)
       return
     end
 
-    bcache.git_obj:lock(function()
-      -- Only process files with existing hunks
-      local hunks = bcache.hunks
-      if not hunks or #hunks == 0 then
-        print('No unstaged changes in file to stage')
-        return
-      end
+    local ready, err = bcache:wait_for_hunks()
+    if not ready then
+      message.error('%s', assert(err))
+      return
+    end
 
-      if not util.Path.exists(bcache.git_obj.file) then
-        print('Error: Cannot stage file. Please add it to the working tree.')
-        return
-      end
+    local hunks = bcache.hunks
+    if not hunks or #hunks == 0 then
+      print('No unstaged changes in file to stage')
+      return
+    end
 
-      local err = bcache.git_obj:stage_hunks(hunks)
-      if err then
-        message.error(err)
-        return
-      end
+    err = manager.stage_hunks(bcache, hunks)
 
-      for _, hunk in ipairs(hunks) do
-        if bcache.compare_text then
-          bcache.compare_text = Hunks.apply_to_text(bcache.compare_text, hunk)
-        end
-        table.insert(bcache.staged_diffs, hunk)
-      end
-    end)
-
-    bcache:invalidate()
-    update(bufnr)
+    if err then
+      message.error('%s', err)
+      return
+    end
+    update_diff(bufnr)
   end)
 end
 

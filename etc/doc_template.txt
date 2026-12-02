@@ -185,5 +185,22 @@ GitSignsUpdate     After Gitsigns updates its knowledge about hunks.
 GitSignsChanged    After any event in which Gitsigns can potentially change
                    the repository. Provides `file` in the autocmd user data.
 
+==============================================================================
+GIT FILTERS                                             *gitsigns-git-filters*
+
+Gitsigns applies smudge filters when displaying and comparing file content.
+Clean-only filters can still show changes that `git diff` ignores.
+
+Hunk and buffer staging against the index are supported for tracked files
+whose clean filter preserves the existing index content. Staged content is
+passed through the clean filter. Unstaging individual hunks, undo stage hunk,
+and blame are not supported for filtered files.
+
+Resetting hunks and writing a full index buffer are supported. Index writes
+apply clean filters. Use Git to unstage saved files.
+
+After changing filter attributes or configuration, run `:Gitsigns refresh`.
+If a filter fails, Gitsigns clears the affected signs and reports the error.
+
 ------------------------------------------------------------------------------
 vim:tw=78:ts=8:ft=help:norl:

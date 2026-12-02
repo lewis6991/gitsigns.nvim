@@ -13,10 +13,7 @@ local function write_to_file(path, text)
   if f == nil then
     error(err)
   end
-  for _, l in ipairs(text) do
-    f:write(l)
-    f:write('\n')
-  end
+  f:write(table.concat(text, '\n'))
   f:close()
 end
 
@@ -70,18 +67,25 @@ function M.run_diff(text_cmp, text_buf)
   }, {
     -- git-diff implies --exit-code
     ignore_error = true,
+    text = false,
   })
 
+  local node --- @type Gitsigns.Hunk.Node?
   for _, line in ipairs(out) do
     if vim.startswith(line, '@@') then
       results[#results + 1] = Hunks.parse_diff_line(line)
+      node = nil
     elseif #results > 0 then
       local r = results[#results]
       --- @cast r -?
       if line:sub(1, 1) == '-' then
-        r.removed.lines[#r.removed.lines + 1] = line:sub(2)
+        node = r.removed
+        node.lines[#node.lines + 1] = line:sub(2)
       elseif line:sub(1, 1) == '+' then
-        r.added.lines[#r.added.lines + 1] = line:sub(2)
+        node = r.added
+        node.lines[#node.lines + 1] = line:sub(2)
+      elseif node and line == '\\ No newline at end of file' then
+        node.no_nl_at_eof = true
       end
     end
   end

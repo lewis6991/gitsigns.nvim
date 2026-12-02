@@ -23,14 +23,10 @@ local test_file --- @type string
 
 helpers.env()
 
---- Read the index without converting its line endings.
+--- @param relpath? string
 --- @return string
-local function index_text()
-  return exec_lua(function(dir)
-    local result = vim.system({ 'git', '-C', dir, 'show', ':newfile.txt' }, { text = false }):wait()
-    assert(result.code == 0, result.stderr)
-    return result.stdout
-  end, scratch)
+local function index_text(relpath)
+  return helpers.index_text(relpath or 'newfile.txt')
 end
 
 --- @param exp_hunks string[]
@@ -113,6 +109,65 @@ describe('actions', function()
     end)
 
     expect_hunks({})
+  end)
+
+  it('rejects staging hunks when the working file is gone', function()
+    setup_test_repo({ test_file_text = { 'original' } })
+    edit(test_file)
+    wait_for_attach()
+
+    set_lines(0, -1, { 'updated' })
+    expect_hunks({ '@@ -1,1 +1,1 @@' })
+    eq(0, helpers.fn.delete(test_file))
+
+    exec_lua(function()
+      _G.stage_messages = {}
+      vim.notify = function(msg)
+        table.insert(_G.stage_messages, msg)
+      end
+    end)
+    for i, action in ipairs({ 'stage_buffer', 'stage_hunk' }) do
+      command('Gitsigns ' .. action)
+      expectf(function()
+        local msg = exec_lua('return _G.stage_messages[...]', i)
+        eq('Cannot stage hunks for a file missing from the working tree', msg)
+      end)
+      eq('original\n', index_text('dummy.txt'))
+    end
+  end)
+
+  it('restores the final newline when unstaging or undoing a hunk', function()
+    setup_test_repo({ test_file_text = { 'original' } })
+    edit(test_file)
+    wait_for_attach()
+
+    command('setlocal noendofline nofixendofline')
+    set_lines(0, -1, { 'updated' })
+    expect_hunks({ '@@ -1,1 +1,1 @@' })
+
+    stage_hunk({ 1, 1 })
+    eq('updated', helpers.index_text('dummy.txt'))
+    stage_hunk({ 1, 1 })
+    eq('original\n', helpers.index_text('dummy.txt'))
+
+    stage_hunk({ 1, 1 })
+    command_wait_gitsigns_update('Gitsigns undo_stage_hunk')
+    eq('original\n', helpers.index_text('dummy.txt'))
+  end)
+
+  it('refreshes the comparison when unstaging below an unstaged insertion', function()
+    setup_test_repo({ test_file_text = { 'one', 'two', 'three', 'four', 'five' } })
+    write_to_file(test_file, { 'one', 'two', 'three', 'FOUR', 'five' })
+    git('add', test_file)
+    edit(test_file)
+    wait_for_attach()
+
+    set_lines(0, 0, { 'new' })
+    expect_hunks({ '@@ -0 +1,1 @@' })
+    stage_hunk({ 5, 5 })
+
+    eq('one\ntwo\nthree\nfour\nfive\n', helpers.index_text('dummy.txt'))
+    expect_hunks({ '@@ -0 +1,1 @@', '@@ -4,1 +5,1 @@' })
   end)
 
   it('works with commands', function()
@@ -549,6 +604,37 @@ describe('actions', function()
 
     command_wait_gitsigns_update('Gitsigns undo_stage_hunk')
     expect_hunks({ '@@ -1 +2,2 @@' })
+  end)
+
+  it('keeps a staged hunk available for undo after a failed attempt', function()
+    setup_test_repo({ test_file_text = { 'one', 'two' } })
+    edit(test_file)
+    wait_for_attach()
+    set_lines(0, 1, { 'ONE' })
+    expect_hunks({ '@@ -1,1 +1,1 @@' })
+    command_wait_gitsigns_update('Gitsigns stage_hunk')
+
+    local staged = helpers.fn.systemlist({ 'git', '-C', scratch, 'rev-parse', ':dummy.txt' })[1]
+    write_to_file(test_file, { 'external' })
+    git('add', 'dummy.txt')
+    exec_lua(function()
+      require('gitsigns.config').config.debug_mode = false
+      _G.undo_messages = {}
+      vim.notify = function(msg)
+        table.insert(_G.undo_messages, msg)
+      end
+    end)
+
+    command('Gitsigns undo_stage_hunk')
+    expectf(function()
+      eq(1, exec_lua('return #_G.undo_messages'))
+    end)
+    eq({ 'external' }, helpers.fn.systemlist({ 'git', '-C', scratch, 'show', ':dummy.txt' }))
+
+    -- Restore the expected index, then retry the same undo request.
+    git('update-index', '--cacheinfo', '100644,' .. staged .. ',dummy.txt')
+    command_wait_gitsigns_update('Gitsigns undo_stage_hunk')
+    eq({ 'one', 'two' }, helpers.fn.systemlist({ 'git', '-C', scratch, 'show', ':dummy.txt' }))
   end)
 
   it('preserves foldenable in diffthis windows after staging a hunk', function()
