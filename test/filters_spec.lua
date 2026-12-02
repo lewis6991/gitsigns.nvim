@@ -6,11 +6,19 @@ local command = api.nvim_command
 
 helpers.env()
 
--- The checkout adds a header and has CRLF line endings. The clean filter trims
--- trailing spaces on CRLF lines before removing the CRs and header.
-local clean = [=[sed "s/[[:blank:]]*$(printf '\r')$/$(printf '\r')/"]=]
-  .. " | tr -d '\\r' | sed '/^header$/d; s/^work:/stored:/'"
-local smudge = "printf 'header\\r\\n'; sed 's/^stored:/work:/'"
+-- Use binary pipes so the filters produce the same checkout bytes on Windows.
+-- The clean filter trims trailing spaces only on CRLF lines.
+local clean = [[perl -ne '
+  BEGIN { binmode STDIN, ":raw"; binmode STDOUT, ":raw" }
+  s/[ \t]*\r\n$/\n/;
+  s/^work:/stored:/;
+  print unless /^header$/;
+']]
+local smudge = [[perl -pe '
+  BEGIN { binmode STDIN, ":raw"; binmode STDOUT, ":raw"; print "header\r\n" }
+  s/^stored:/work:/;
+  s/\r?\n$/\r\n/;
+']]
 local original = { 'header', 'work:one', 'work:two' }
 
 --- @return string
