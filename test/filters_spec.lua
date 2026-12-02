@@ -8,17 +8,26 @@ helpers.env()
 
 -- Use binary pipes so the filters produce the same checkout bytes on Windows.
 -- The clean filter trims trailing spaces only on CRLF lines.
-local clean = [[perl -ne '
-  BEGIN { binmode STDIN, ":raw"; binmode STDOUT, ":raw" }
-  s/[ \t]*\r\n$/\n/;
-  s/^work:/stored:/;
-  print unless /^header$/;
-']]
-local smudge = [[perl -pe '
-  BEGIN { binmode STDIN, ":raw"; binmode STDOUT, ":raw"; print "header\r\n" }
-  s/^stored:/work:/;
-  s/\r?\n$/\r\n/;
-']]
+local filter = [[
+binmode STDIN, ":raw";
+binmode STDOUT, ":raw";
+
+my $smudge = shift(@ARGV) eq "smudge";
+print "header\r\n" if $smudge;
+while (<STDIN>) {
+  if ($smudge) {
+    s/^stored:/work:/;
+    s/\r?\n$/\r\n/;
+  } else {
+    s/[ \t]*\r\n$/\n/;
+    next if /^header$/;
+    s/^work:/stored:/;
+  }
+  print;
+}
+]]
+local clean = 'perl filter.pl clean'
+local smudge = 'perl filter.pl smudge'
 local original = { 'header', 'work:one', 'work:two' }
 
 --- @return string
@@ -37,6 +46,7 @@ describe('Git filters', function()
     helpers.chdir_tmp()
     helpers.setup_test_repo({ no_add = true })
     helpers.write_to_file(helpers.test_file, original, { newline = '\r\n' })
+    helpers.write_to_file(helpers.scratch .. '/filter.pl', vim.split(filter, '\n'))
     helpers.write_to_file(
       helpers.scratch .. '/.gitattributes',
       { '*.txt filter=demo text eol=crlf' }
@@ -45,6 +55,24 @@ describe('Git filters', function()
     helpers.git('config', 'filter.demo.smudge', smudge)
     helpers.git('add', '.')
     helpers.git('commit', '-m', 'Add filtered file')
+    local checkout = exec_lua(function(dir)
+      local result = vim
+        .system({
+          'git',
+          '-C',
+          dir,
+          '-c',
+          'filter.demo.required=true',
+          'cat-file',
+          '--filters',
+          ':dummy.txt',
+        }, { text = false })
+        :wait()
+      assert(result.code == 0, result.stderr)
+      return result.stdout
+    end, helpers.scratch)
+    eq(table.concat(original, '\r\n') .. '\r\n', checkout)
+
     helpers.setup_gitsigns(helpers.test_config)
     exec_lua(function()
       _G.filter_messages = {}
