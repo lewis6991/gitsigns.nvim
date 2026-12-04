@@ -66,6 +66,30 @@ describe('revision buffers', function()
     eq(-1, helpers.fn.bufwinid(revision))
   end)
 
+  it('opens a split diff for a file with a # in its path', function()
+    local dir = helpers.scratch .. '/folder#78'
+    local file = dir .. '/file.txt'
+    helpers.mkdir(dir)
+    helpers.write_to_file(file, { 'committed' })
+    helpers.git('add', file)
+    helpers.git('commit', '-m', 'Add a nested file')
+    helpers.write_to_file(file, { 'working tree' })
+    helpers.edit(file)
+    helpers.wait_for_attach()
+
+    local source = api.nvim_get_current_win()
+    api.nvim_command('Gitsigns diffthis HEAD')
+    helpers.expectf(function()
+      eq(2, #api.nvim_tabpage_list_wins(0))
+    end)
+    eq(source, api.nvim_get_current_win())
+    eq(true, exec_lua('return vim.wo.diff'))
+
+    api.nvim_command('wincmd p')
+    eq(true, exec_lua('return vim.wo.diff'))
+    eq({ 'committed' }, api.nvim_buf_get_lines(0, 0, -1, false))
+  end)
+
   it('shows the current file at a revision and writes its index view', function()
     local file = helpers.scratch .. '/nested/file with spaces.txt'
     helpers.mkdir(helpers.scratch .. '/nested')
@@ -306,21 +330,19 @@ describe('revision buffers', function()
     eq({}, exec_lua('return require("gitsigns").get_hunks()'))
   end)
 
-  it('shows another file at the same revision with its own line endings', function()
+  it('shows another file with a # in its name and its own line endings', function()
     helpers.git('config', 'core.autocrlf', 'false')
-    helpers.write_to_file(
-      helpers.scratch .. '/other file=.txt',
-      { 'other', 'file' },
-      { newline = '\r\n' }
-    )
-    helpers.git('add', 'other file=.txt')
+    local name = 'other file#78=.txt'
+    local file = helpers.scratch .. '/' .. name
+    helpers.write_to_file(file, { 'other', 'file' }, { newline = '\r\n' })
+    helpers.git('add', name)
     helpers.git('commit', '-m', 'Add another file')
     helpers.setup_gitsigns(vim.tbl_extend('force', helpers.test_config, { base = 'HEAD' }))
     helpers.edit(helpers.test_file)
     helpers.wait_for_attach()
     eq('unix', exec_lua('return vim.bo.fileformat'))
 
-    api.nvim_command('Gitsigns show HEAD:other\\ file=.txt --open=split')
+    api.nvim_command('Gitsigns show HEAD:other\\ file#78=.txt --open=split')
     helpers.expectf(function()
       eq({ 'other', 'file' }, api.nvim_buf_get_lines(0, 0, -1, false))
     end)
@@ -341,7 +363,7 @@ describe('revision buffers', function()
         helpers.fn.systemlist({ 'git', '-C', helpers.scratch, 'show', ':dummy.txt' })
       )
     end)
-    eq({ 'other', 'file' }, helpers.fn.readfile(helpers.scratch .. '/other file=.txt'))
+    eq({ 'other', 'file' }, helpers.fn.readfile(file))
     eq(
       { 'dummy.txt' },
       helpers.fn.systemlist({ 'git', '-C', helpers.scratch, 'diff', '--cached', '--name-only' })
