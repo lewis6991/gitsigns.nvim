@@ -225,6 +225,20 @@ function M.buf_rename(bufnr, name)
   delete_old_name_buffer(bufnr, old_name)
 end
 
+--- Open an existing named buffer without expanding its name.
+--- Preserve the alternate file unless the caller sets keepalt to false.
+--- @param bufnr integer
+--- @param open 'edit'|'split'|'vsplit'|'tabnew'|'diffsplit'
+--- @param mods? vim.api.keyset.cmd_mods
+function M.open_buf(bufnr, open, mods)
+  vim.cmd[open]({
+    vim.api.nvim_buf_get_name(bufnr),
+    -- Ex filename expansion can execute shell commands embedded in a filename.
+    magic = { file = false, bar = false },
+    mods = vim.tbl_extend('keep', mods or {}, { keepalt = true }),
+  })
+end
+
 --- @param events string[]
 --- @param f fun()
 function M.noautocmd(events, f)

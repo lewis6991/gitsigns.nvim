@@ -360,9 +360,9 @@ local function diffthis_rev(base, opts)
   local bufnr = api.nvim_get_current_buf()
   local git_obj = assert(cache[bufnr]).git_obj
 
-  local bufname, dbuf, created, loaded =
+  local _, dbuf, created, loaded =
     M.create_revision_buf(git_obj.repo, base, assert(git_obj.relpath), bufnr)
-  if not bufname then
+  if not dbuf then
     return
   end
 
@@ -371,24 +371,20 @@ local function diffthis_rev(base, opts)
   local cwin = api.nvim_get_current_win()
 
   if opts.unified then
-    Unified.show(cwin, assert(dbuf), created, loaded)
+    Unified.show(cwin, dbuf, created, loaded)
     return
   end
 
-  vim.cmd.diffsplit({
-    bufname,
-    mods = {
-      vertical = opts.vertical,
-      split = opts.split or config.diffthis.split,
-      keepalt = true,
-    },
+  util.open_buf(dbuf, 'diffsplit', {
+    vertical = opts.vertical,
+    split = opts.split or config.diffthis.split,
   })
 
   api.nvim_set_current_win(cwin)
 
   -- Reset 'diff' option for the current window if the diff buffer is hidden
   api.nvim_create_autocmd('BufHidden', {
-    buffer = assert(dbuf),
+    buffer = dbuf,
     callback = function()
       if not api.nvim_win_is_valid(cwin) then
         return
@@ -462,7 +458,7 @@ function M.show(ref, opts)
   end
 
   local git_obj = cache[bufnr].git_obj
-  local bufname =
+  local bufname, dbuf =
     M.create_revision_buf(git_obj.repo, ref, opts.path or assert(git_obj.relpath), bufnr)
   if not bufname then
     log.dprint('No bufname for revision ' .. tostring(ref))
@@ -470,7 +466,7 @@ function M.show(ref, opts)
   end
 
   log.dprint('bufname ' .. bufname)
-  vim.cmd[opts.open or 'edit']({ bufname, mods = { keepalt = true } })
+  util.open_buf(assert(dbuf), opts.open or 'edit')
 
   -- Wait for the buffer to attach in case the user passes a callback that
   -- requires the buffer to be attached.

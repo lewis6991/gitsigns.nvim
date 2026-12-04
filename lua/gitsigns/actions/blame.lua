@@ -533,7 +533,9 @@ function M.blame(opts)
 
   if vim.wo[win].winbar ~= '' and blm_wlo.winbar == '' then
     local name = api.nvim_buf_get_name(bufnr)
-    blm_wlo.winbar = vim.fn.fnamemodify(name, ':.')
+    local relative_name = vim.fn.fnamemodify(name, ':.')
+    -- Double '%' so the filename is displayed literally in the winbar.
+    blm_wlo.winbar = relative_name:gsub('%%', '%%%%')
   end
 
   blm_wlo.winfixbuf = true

@@ -91,6 +91,37 @@ describe('blame', function()
     helpers.setup_path()
   end)
 
+  it('displays a literal % in the blame window title', function()
+    setup_gitsigns(test_config)
+    setup_test_repo()
+    helpers.api.nvim_set_current_dir(scratch)
+    local name = 'report%l.txt'
+    local file = scratch .. '/' .. name
+    write_to_file(file, { 'one' })
+    git('add', file)
+    git('commit', '-m', 'Add report')
+    edit(file)
+    wait_for_attach()
+
+    exec_lua(function()
+      vim.wo.winbar = 'Source'
+      vim.api.nvim_create_autocmd('FileType', {
+        pattern = 'gitsigns-blame',
+        callback = function()
+          vim.wo.winbar = ''
+        end,
+      })
+    end)
+    open_blame_panel()
+
+    eq(
+      name,
+      exec_lua(function()
+        return vim.api.nvim_eval_statusline(vim.wo.winbar, { use_winbar = true }).str
+      end)
+    )
+  end)
+
   it('stops blame when comparison loading times out and recovers when it completes', function()
     setup_gitsigns(test_config)
     setup_test_repo({ test_file_text = { 'one', 'two' } })
