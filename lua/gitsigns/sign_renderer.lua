@@ -127,6 +127,22 @@ function M.reset()
   signs_staged:reset()
 end
 
+--- Place signs in a comparison buffer using the normal sign and gutter settings.
+--- @param bufnr integer
+--- @param signs Gitsigns.Sign[]
+--- @param staged? boolean
+function M.add_signs(bufnr, signs, staged)
+  local renderer = staged and signs_staged or signs_normal
+  renderer:add(bufnr, signs)
+end
+
+--- @param bufnr integer
+function M.clear_signs(bufnr)
+  signs_normal:remove(bufnr)
+  signs_staged:remove(bufnr)
+  redraw_statuscol(bufnr)
+end
+
 do -- Module-level activation
   manager.on_lines(function(ctx)
     signs_normal:on_lines(ctx.bufnr, ctx.first, ctx.last_orig, ctx.last_new)
@@ -154,9 +170,7 @@ do -- Module-level activation
       return
     end
 
-    signs_normal:remove(bufnr)
-    signs_staged:remove(bufnr)
-    redraw_statuscol(bufnr)
+    M.clear_signs(bufnr)
   end)
 
   manager.on_win(function(ctx)

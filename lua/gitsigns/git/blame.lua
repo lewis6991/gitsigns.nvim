@@ -2,6 +2,7 @@ local uv = vim.uv
 
 local error_once = require('gitsigns.message').error_once
 local log = require('gitsigns.debug.log')
+local errors = require('gitsigns.git.errors')
 local util = require('gitsigns.util')
 
 --- @class Gitsigns.CommitInfo
@@ -72,6 +73,23 @@ function M.get_blame_nc(file, lnum)
     commit = not_committed(file),
     filename = file,
   }
+end
+
+--- @param file string
+--- @param contents string[]
+--- @return table<integer, Gitsigns.BlameInfo>
+local function uncommitted_lines(file, contents)
+  local commit = not_committed(file)
+  local ret = {} --- @type table<integer, Gitsigns.BlameInfo>
+  for i in ipairs(contents) do
+    ret[i] = {
+      orig_lnum = 0,
+      final_lnum = i,
+      commit = commit,
+      filename = file,
+    }
+  end
+  return ret
 end
 
 ---@param x any
@@ -224,30 +242,33 @@ end
 --- @return table<integer, Gitsigns.BlameInfo>
 --- @return table<string, Gitsigns.CommitInfo?>
 function M.run_blame(obj, contents, lnum, revision, opts)
-  local ret = {} --- @type table<integer,Gitsigns.BlameInfo>
-
   if obj.object_missing or not obj.object_name or obj.repo.abbrev_head == '' then
     assert(contents, 'contents must be provided for files without a base object')
     -- Untracked files and files missing from the selected revision have no
     -- blame source, so report their contents as uncommitted.
-    local commit = not_committed(obj.file)
-    for i in ipairs(contents) do
-      ret[i] = {
-        orig_lnum = 0,
-        final_lnum = i,
-        commit = commit,
-        filename = obj.file,
-      }
-    end
-    return ret, {}
+    return uncommitted_lines(obj.file, contents), {}
   end
 
+  return M.run_blame_path(obj.repo, assert(obj.relpath), contents, lnum, revision, opts)
+end
+
+--- @async
+--- @param repo Gitsigns.Repo
+--- @param path string
+--- @param contents? string[] File-encoded contents.
+--- @param lnum? integer|[integer, integer]
+--- @param revision? string
+--- @param opts? Gitsigns.BlameOpts
+--- @return table<integer, Gitsigns.BlameInfo>
+--- @return table<string, Gitsigns.CommitInfo?>
+function M.run_blame_path(repo, path, contents, lnum, revision, opts)
   --- @type Gitsigns.BlameOpts
   --- EmmyLuaLs/emmylua-analyzer-rust#921
   opts = opts or {}
 
-  local ignore_file = obj.repo.toplevel .. '/.git-blame-ignore-revs'
+  local ignore_file = repo.toplevel .. '/.git-blame-ignore-revs'
 
+  local ret = {} --- @type table<integer, Gitsigns.BlameInfo>
   local commits = {} --- @type table<string,Gitsigns.CommitInfo?>
 
   local reader = buffered_line_reader(function(readline)
@@ -261,7 +282,7 @@ function M.run_blame(obj, contents, lnum, revision, opts)
 
   local contents_str = contents and table.concat(contents, '\n') or nil
 
-  local _, stderr = obj.repo:command(
+  local _, stderr = repo:command(
     util.flatten({
       'blame',
       -- Stdin represents the file, not the output of its textconv filter.
@@ -274,7 +295,7 @@ function M.run_blame(obj, contents, lnum, revision, opts)
       uv.fs_stat(ignore_file) and { '--ignore-revs-file', ignore_file },
       revision,
       '--',
-      obj.relpath,
+      path,
     }),
     {
       stdin = contents_str,
@@ -282,6 +303,10 @@ function M.run_blame(obj, contents, lnum, revision, opts)
       ignore_error = true,
     }
   )
+
+  if stderr and contents and stderr:match(errors.e.no_such_path) then
+    return uncommitted_lines(path, contents), {}
+  end
 
   if stderr then
     local msg = 'Error running git-blame: ' .. stderr

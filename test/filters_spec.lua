@@ -205,6 +205,35 @@ describe('Git filters', function()
     eq(original, helpers.fn.readfile(helpers.test_file))
   end)
 
+  it('shows checkout text in a patch review and its full file diff', function()
+    api.nvim_buf_set_lines(0, 2, 3, false, { 'work:three' })
+    command('write')
+    command('Gitsigns diff --patch')
+
+    helpers.expectf(function()
+      eq('gitsigns-patch', exec_lua('return vim.bo.filetype'))
+      eq(
+        { '', 'header', 'work:one', 'work:two', 'work:three' },
+        api.nvim_buf_get_lines(0, 0, -1, false)
+      )
+    end)
+
+    helpers.feed(']c<CR>')
+    helpers.expectf(function()
+      local sides = exec_lua(function()
+        local result = {}
+        for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+          if vim.wo[win].diff then
+            local buf = vim.api.nvim_win_get_buf(win)
+            result[#result + 1] = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+          end
+        end
+        return result
+      end)
+      eq({ original, { 'header', 'work:one', 'work:three' } }, sides)
+    end)
+  end)
+
   it('reports that blame is unavailable for a filtered file', function()
     command('Gitsigns blame_line')
     helpers.expectf(function()

@@ -39,19 +39,10 @@ local function apply_word_diff(ctx)
     return
   end
 
-  if hunk.added.count ~= hunk.removed.count then
-    return
-  end
-
   local pos = lnum - hunk.added.start + 1
 
-  local added_line = assert(hunk.added.lines[pos])
-  local removed_line = assert(hunk.removed.lines[pos])
-
-  local _, added_regions = require('gitsigns.diff_int').run_word_diff(
-    { removed_line },
-    { added_line }
-  )
+  local _, added_regions =
+    require('gitsigns.diff_int').run_word_diff(hunk.removed.lines, hunk.added.lines, pos)
 
   local cols = #line
 

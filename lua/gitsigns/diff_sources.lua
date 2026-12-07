@@ -104,4 +104,145 @@ function M.set_filetype(bufnr, path)
   end
 end
 
+--- @param mode string
+--- @param worktree boolean
+function M.is_special(mode, worktree)
+  return mode == '000000' or mode == '160000' or (worktree and mode == '120000')
+end
+
+--- Read the live gitlink as Git displays it, including any reported dirty state.
+--- @async
+--- @param repo Gitsigns.Repo
+--- @param path string
+--- @param oid string Fallback when the nested repository is unavailable.
+--- @return string
+local function worktree_gitlink(repo, path, oid)
+  local diff = repo:command({
+    'diff',
+    '--submodule=short',
+    '--unified=0',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--',
+    path,
+  }, { ignore_error = true })
+  for _, line in ipairs(diff) do
+    local commit = line:match('^%+Subproject commit (%S+)$')
+    if commit then
+      return commit
+    end
+  end
+
+  -- Untracked repositories and gitlinks without a working-tree diff still show HEAD.
+  local absolute = vim.fs.joinpath(repo.toplevel, path)
+  local subrepo = require('gitsigns.git.repo').get(absolute)
+  if subrepo then
+    if subrepo.toplevel == absolute then
+      local head, _, code = subrepo:command(
+        { 'rev-parse', '--verify', 'HEAD' },
+        { ignore_error = true }
+      )
+      oid = code == 0 and assert(head[1]) or '(unborn)'
+    end
+    subrepo:unref()
+  end
+  return oid
+end
+
+--- Read a Git entry that cannot be represented by an ordinary file buffer.
+--- @async
+--- @param repo Gitsigns.Repo
+--- @param path string
+--- @param mode string
+--- @param oid string
+--- @param worktree boolean
+--- @return string[]?
+function M.read_special(repo, path, mode, oid, worktree)
+  if mode == '000000' then
+    return {}
+  elseif mode == '160000' then
+    return { 'Subproject commit ' .. (worktree and worktree_gitlink(repo, path, oid) or oid) }
+  elseif worktree and mode == '120000' then
+    -- Git compares the link target rather than the file it points to.
+    local link = vim.uv.fs_readlink(vim.fs.joinpath(repo.toplevel, path))
+    if link then
+      return vim.split(link, '\n', { plain = true })
+    end
+  end
+end
+
+--- Identify a live working file. Reading it still uses saved disk contents.
+--- @param path string
+--- @param mode string
+--- @return Gitsigns.DiffSource
+function M.worktree(path, mode)
+  return { kind = mode == '000000' and 'missing' or 'worktree', path = path, mode = mode, oid = '' }
+end
+
+--- Read saved content. This never loads or changes a user's file buffer.
+--- @async
+--- @param repo Gitsigns.Repo
+--- @param source Gitsigns.DiffSource
+--- @return string[] text
+--- @return string? filter
+function M.read(repo, source)
+  local worktree = source.kind == 'worktree'
+  local special = M.read_special(repo, source.path, source.mode, source.oid, worktree)
+  if special then
+    if source.mode == '160000' then
+      special[#special + 1] = ''
+    end
+    return special
+  end
+
+  if worktree then
+    local filter, err = repo:get_filter(source.path)
+    assert(not err, err)
+    return vim.fn.readfile(vim.fs.joinpath(repo.toplevel, source.path), 'b'), filter
+  end
+
+  if source.oid:find('[^0]') then
+    local text, err, filter = repo:get_file_text(source.oid, source.path)
+    assert(not err, err)
+    return text, filter
+  end
+  return {}
+end
+
+--- Compare decoded saved text using Git's checkout and line-ending policy.
+--- @async
+--- @param repo Gitsigns.Repo
+--- @param source Gitsigns.DiffSource
+--- @param buf integer
+--- @param filter? string
+--- @return string[]
+function M.comparison_lines(repo, source, buf, filter)
+  local lines = util.buf_lines(buf)
+  if source.kind ~= 'worktree' or filter or not vim.startswith(source.mode, '100') then
+    return lines
+  end
+
+  -- Mixed endings can be read as unix. Inspect the bytes, not 'fileformat'.
+  local crlf = false
+  for i, line in ipairs(lines) do
+    if i < #lines and vim.endswith(line, '\r') then
+      crlf = true
+      break
+    end
+  end
+  if not crlf then
+    return lines
+  end
+  local info = repo:ls_files(source.path)
+  local mode = info and info.normalize_crlf
+  if mode then
+    local encoded, decoded = util.buf_lines(buf, true)
+    local encoding = vim.bo[buf].fileencoding
+    if require('gitsigns.git').should_normalize_crlf(encoded, decoded, encoding, mode) then
+      return util.strip_cr(decoded, decoded[#decoded] ~= '')
+    end
+  end
+  return lines
+end
+
 return M

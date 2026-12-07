@@ -189,7 +189,7 @@ diff({revision}, {paths}, {opts}, {callback})                     *gitsigns.diff
 
     `--commit [REV]` compares a commit with its first parent, or the empty
     tree for a root commit. It defaults to `HEAD`. Press `<CR>` on the SHA or
-    summary to open the message and `q` in the message to close it. Use
+    summary in the per-file panel to open the message and `q` to close it. Use
     |gitsigns.show()| for the full commit and patch.
 
     File filters ~
@@ -216,6 +216,19 @@ diff({revision}, {paths}, {opts}, {callback})                     *gitsigns.diff
     Layout options can go before or after the revision. In Lua, set the
     `diff` option to the layout name. `--unified` and `{ unified = true }`
     also select the unified layout.
+
+    Use `--patch` to append all file diffs into a single buffer, similar to the
+    output of `git diff` or tools such as `delta`. By default, it shows
+    unstaged changes, then staged changes. Partially staged files appear in both
+    sections.
+
+    • `--diff=unified` / `--diff=split`: layout (default: unified).
+    • `]f` / `[f`: next / previous file.
+    • `]c` / `[c`: next / previous hunk, including staged changes.
+    • `za` on a file header: toggle its fold.
+    • `<CR>` in the sidebar: jump to the file; `<S-CR>` keeps sidebar focus.
+    • `<CR>` on a header or code line: open the full file diff in a new tab.
+    • `q`: return to the review or close it.
 
     Panel keys ~
 
@@ -281,11 +294,13 @@ diff({revision}, {paths}, {opts}, {callback})                     *gitsigns.diff
         {paths}    (`string[]?`): Git pathspecs.
         {opts}     (`Gitsigns.DiffPanelOpts?`): Additional options.
                    • {diff}: (`("none"|"split"|"unified")?`)
-                     How to display files. Defaults to `'split'`.
+                     Layout. Default: `'split'`, or `'unified'` with `patch`.
                    • {unified}: (`boolean?`)
                      Alias for `diff = 'unified'` when `diff` is omitted.
                    • {commit}: (`boolean?`)
                      Compare a commit (default: `HEAD`) with its first parent.
+                   • {patch}: (`boolean?`)
+                     Open the continuous patch view.
         {callback} (`(fun(err: string?))?`)
 
 show({revision}, {opts}, {callback})                         *gitsigns.show()*

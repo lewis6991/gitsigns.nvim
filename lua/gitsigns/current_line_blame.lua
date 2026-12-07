@@ -16,6 +16,40 @@ local update_tasks = {} --- @type table<integer, Gitsigns.async.Task<nil>?>
 
 local M = {}
 
+--- @class Gitsigns.LineBlameSource
+--- @field username string
+--- @field read async fun(lnum: integer, opts: Gitsigns.BlameOpts): Gitsigns.BlameInfo?
+
+local sources = {} --- @type table<integer, Gitsigns.LineBlameSource>
+
+--- Supply blame for a buffer whose lines belong to other files or revisions.
+--- @param bufnr integer
+--- @param source? Gitsigns.LineBlameSource
+function M.set_source(bufnr, source)
+  sources[bufnr] = source
+end
+
+--- @param bufnr integer
+--- @return Gitsigns.LineBlameSource?
+local function get_source(bufnr)
+  local source = sources[bufnr]
+  if source then
+    return source
+  end
+
+  local entry = cache[bufnr]
+  if entry and entry.git_obj.object_name then
+    return {
+      username = entry.git_obj.repo.username,
+      --- @async
+      read = function(lnum, opts)
+        local blame_info = entry:get_blame(lnum, opts)
+        return blame_info
+      end,
+    }
+  end
+end
+
 --- @param bufnr integer
 local function reset(bufnr)
   if not api.nvim_buf_is_valid(bufnr) then
@@ -72,11 +106,10 @@ local function line_len(bufnr, lnum)
   return len
 end
 
----@param bcache Gitsigns.CacheEntry
+---@param username string
 ---@param blame_info Gitsigns.BlameInfoPublic
 ---@return Gitsigns.BlameFmtChunk[]
-local function get_blame_virt_text(bcache, blame_info)
-  local git_obj = bcache.git_obj
+local function get_blame_virt_text(username, blame_info)
   local use_nc = blame_info.author == 'Not Committed Yet'
   local config_key = use_nc and 'current_line_blame_formatter_nc' or 'current_line_blame_formatter'
   local fallback_formatter = use_nc and schema.current_line_blame_formatter_nc.default
@@ -86,7 +119,7 @@ local function get_blame_virt_text(bcache, blame_info)
     or config.current_line_blame_formatter
 
   if type(clb_formatter) == 'function' then
-    local ok, result = pcall(clb_formatter, git_obj.repo.username, blame_info)
+    local ok, result = pcall(clb_formatter, username, blame_info)
     if not ok then
       error_once('Failed running config.%s, using default:\n   %s', config_key, result)
       clb_formatter = fallback_formatter
@@ -105,7 +138,7 @@ local function get_blame_virt_text(bcache, blame_info)
 
   return {
     {
-      BlameFormatter.expand_string(clb_formatter, git_obj.repo.username, blame_info, {
+      BlameFormatter.expand_string(clb_formatter, username, blame_info, {
         self_author_text = 'You',
       }),
       'GitSignsCurrentLineBlame',
@@ -113,15 +146,15 @@ local function get_blame_virt_text(bcache, blame_info)
   }
 end
 
---- @param bcache Gitsigns.CacheEntry
+--- @param bufnr integer
 --- @param lnum integer
 --- @param blame_info Gitsigns.BlameInfo
 --- @param opts Gitsigns.CurrentLineBlameOpts
-local function handle_blame_info(bcache, lnum, blame_info, opts)
-  local bufnr = bcache.bufnr
+--- @param username string
+local function handle_blame_info(bufnr, lnum, blame_info, opts, username)
   blame_info = util.convert_blame_info(blame_info)
 
-  local virt_text = get_blame_virt_text(bcache, blame_info)
+  local virt_text = get_blame_virt_text(username, blame_info)
   local virt_text_str = flatten_virt_text(virt_text)
 
   vim.b[bufnr].gitsigns_blame_line_dict = blame_info
@@ -173,11 +206,7 @@ end
 --- @param bufnr integer
 local function update(bufnr)
   async.schedule()
-  if not config.current_line_blame or not api.nvim_buf_is_valid(bufnr) then
-    return
-  end
-
-  if insert_mode() then
+  if not config.current_line_blame or not api.nvim_buf_is_valid(bufnr) or insert_mode() then
     return
   end
 
@@ -194,16 +223,19 @@ local function update(bufnr)
     return
   end
 
-  local bcache = cache[bufnr]
-  if not bcache or not bcache.git_obj.object_name then
+  local source = get_source(bufnr)
+  if not source then
     return
   end
 
   local opts = config.current_line_blame_opts
+  local blame_info = source.read(lnum, opts)
 
-  local blame_info = bcache:get_blame(lnum, opts)
-
-  if not api.nvim_win_is_valid(winid) or bufnr ~= api.nvim_win_get_buf(winid) then
+  if
+    winid ~= api.nvim_get_current_win()
+    or bufnr ~= api.nvim_win_get_buf(winid)
+    or insert_mode()
+  then
     return
   end
 
@@ -218,7 +250,9 @@ local function update(bufnr)
     return
   end
 
-  handle_blame_info(bcache, lnum, blame_info, opts)
+  if not foldclosed(winid, lnum) then
+    handle_blame_info(bufnr, lnum, blame_info, opts, source.username)
+  end
 end
 
 -- TODO(lewis6991): opts.delay is always defined as the schema set
@@ -248,12 +282,16 @@ M.update = debounce.debounce_trailing(
 )
 
 function M.refresh()
+  -- Cancel pending reads before resetting annotations and queuing the new update.
   for bufnr, task in pairs(update_tasks) do
     update_tasks[bufnr] = nil
     task:close()
   end
 
   for k in pairs(cache) do
+    reset(k)
+  end
+  for k in pairs(sources) do
     reset(k)
   end
 
