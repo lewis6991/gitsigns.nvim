@@ -1321,8 +1321,8 @@ describe('diff panel', function()
       local panel, panel_win = api.nvim_get_current_buf(), api.nvim_get_current_win()
       select_file('dummy.txt')
       local right, buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
-      local snapshot = diff == 'split'
-        and api.nvim_win_get_buf(helpers.fn.win_getid(helpers.fn.winnr('h')))
+      local left = diff == 'split' and helpers.fn.win_getid(helpers.fn.winnr('h'))
+      local index_buf = left and api.nvim_win_get_buf(left)
       api.nvim_win_set_cursor(right, { 8, 1 })
       select_file('z.txt', '$')
       api.nvim_set_current_win(right)
@@ -1349,7 +1349,7 @@ describe('diff panel', function()
         local partial = vim.deepcopy(original)
         partial[2] = lines[2]
         expect_diff(partial, lines)
-        eq(false, api.nvim_buf_is_valid(assert(snapshot)))
+        eq(index_buf, api.nvim_win_get_buf(assert(left)))
       elseif diff == 'unified' then
         helpers.expectf(function()
           eq({ 'eight' }, unified_removed())
@@ -1360,6 +1360,13 @@ describe('diff panel', function()
       api.nvim_set_current_win(source_win)
       api.nvim_command('Gitsigns stage_buffer')
       expect_review({ 'Unstaged', ' ? z.txt', '', 'Staged', ' M dummy.txt' }, source_win)
+      if index_buf then
+        helpers.expectf(function()
+          local head_buf = api.nvim_win_get_buf(assert(left))
+          eq(original, api.nvim_buf_get_lines(head_buf, 0, -1, false))
+          eq(false, api.nvim_buf_is_valid(index_buf))
+        end)
+      end
 
       -- The Staged row still displays the normal working buffer and its staged signs.
       helpers.expectf(function()
@@ -1376,6 +1383,213 @@ describe('diff panel', function()
       expect_review({ 'Unstaged', ' M dummy.txt', ' ? z.txt' }, source_win)
     end)
   end
+
+  it('keeps open diff folds when staging other hunks in the same file', function()
+    api.nvim_command('set diffopt=internal,filler,context:3')
+    local original = {}
+    for i = 1, 120 do
+      original[i] = ('line %03d'):format(i)
+    end
+    helpers.write_to_file(helpers.test_file, original)
+    git('commit', '-am', 'Add lines')
+
+    local working = vim.deepcopy(original)
+    working[50], working[80] = 'second change', 'third change'
+    table.insert(working, 20, 'first change')
+    helpers.write_to_file(helpers.test_file, working)
+    helpers.edit(helpers.test_file)
+    helpers.wait_for_attach()
+
+    open_diff_command('')
+    api.nvim_command('wincmd l | wincmd l')
+    expect_diff(original, working)
+    local right = api.nvim_get_current_win()
+    local left = helpers.fn.win_getid(helpers.fn.winnr('h'))
+    local index_buf = api.nvim_win_get_buf(left)
+    local ns = api.nvim_create_namespace('index_preview_anchor')
+    local anchor = api.nvim_buf_set_extmark(index_buf, ns, 99, 0, {})
+
+    exec_lua(function()
+      _G.index_preview_updates = {}
+      vim.api.nvim_create_autocmd('User', {
+        pattern = 'GitSignsUpdate',
+        callback = function(args)
+          local buf = args.data.buffer
+          if vim.bo[buf].buftype == 'nowrite' then
+            _G.index_preview_updates[#_G.index_preview_updates + 1] = buf
+          end
+        end,
+      })
+    end)
+
+    --- @param left_line integer
+    --- @param right_line integer
+    local function folds(left_line, right_line)
+      return exec_lua(function(wins, lines)
+        local closed = {}
+        for i, win in ipairs(wins) do
+          closed[i] = vim.api.nvim_win_call(win, function()
+            return vim.fn.foldclosed(lines[i])
+          end)
+        end
+        return closed
+      end, { left, right }, { left_line, right_line })
+    end
+
+    -- Open the fold at the end of the file in both panes.
+    helpers.feed('Gzo')
+    helpers.expectf(function()
+      eq({ -1, -1 }, folds(120, 121))
+    end)
+    eq({ 1, 1 }, folds(1, 1))
+
+    helpers.feed('20G')
+    helpers.stage_hunk()
+    table.insert(original, 20, working[20])
+    expect_diff(original, working)
+    eq({ -1, -1 }, folds(121, 121))
+    eq({ 1, 1 }, folds(1, 1))
+    eq({ 100, 0 }, api.nvim_buf_get_extmark_by_id(index_buf, ns, anchor, {}))
+    eq({ index_buf }, exec_lua('return _G.index_preview_updates'))
+
+    helpers.feed('zR')
+    helpers.expectf(function()
+      eq({ -1, -1 }, folds(1, 1))
+    end)
+    helpers.feed('51G')
+    helpers.stage_hunk()
+    original[51] = working[51]
+    expect_diff(original, working)
+    eq({ -1, -1 }, folds(1, 1))
+    eq({ -1, -1 }, folds(121, 121))
+    eq({ 100, 0 }, api.nvim_buf_get_extmark_by_id(index_buf, ns, anchor, {}))
+    eq({ index_buf, index_buf }, exec_lua('return _G.index_preview_updates'))
+  end)
+
+  --- @param path string
+  local function pause_index_read(path)
+    exec_lua(function(filename)
+      local Repo = require('gitsigns.git.repo')
+      local read = Repo.get_file_text
+      _G.index_reads = 0
+      Repo.get_file_text = function(self, oid, relpath, ...)
+        if relpath == filename and select('#', ...) == 0 then
+          _G.index_reads = _G.index_reads + 1
+          if _G.index_reads == 1 then
+            _G.index_read = coroutine.running()
+            require('gitsigns.async').await(1, function(resume)
+              _G.resume_index_read = resume
+            end)
+          end
+        end
+        return read(self, oid, relpath, ...)
+      end
+    end, path)
+  end
+
+  local function resume_index_read()
+    exec_lua(function()
+      _G.resume_index_read()
+      assert(vim.wait(5000, function()
+        return coroutine.status(_G.index_read) == 'dead'
+      end))
+    end)
+  end
+
+  for _, action in ipairs({ 'closes the panel', 'shares the index buffer' }) do
+    it('finishes a pending index read after the user ' .. action, function()
+      local original = { 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight' }
+      helpers.write_to_file(helpers.test_file, original)
+      git('commit', '-am', 'Add lines')
+      local working = vim.deepcopy(original)
+      working[2], working[8] = 'first change', 'second change'
+      helpers.write_to_file(helpers.test_file, working)
+      helpers.edit(helpers.test_file)
+      helpers.wait_for_attach()
+
+      open_diff_command('')
+      local panel = api.nvim_get_current_win()
+      api.nvim_command('wincmd l | wincmd l')
+      expect_diff(original, working)
+      local left = helpers.fn.win_getid(helpers.fn.winnr('h'))
+      local index_buf = api.nvim_win_get_buf(left)
+
+      pause_index_read('dummy.txt')
+
+      helpers.stage_hunk({ 2, 2 })
+      helpers.expectf(function()
+        eq(true, exec_lua('return _G.resume_index_read ~= nil'))
+      end)
+      local other
+      if action == 'closes the panel' then
+        api.nvim_win_close(panel, false)
+      else
+        other = api.nvim_open_win(index_buf, false, { split = 'below', win = left })
+      end
+
+      resume_index_read()
+      if other then
+        local staged = vim.deepcopy(original)
+        staged[2] = working[2]
+        eq(staged, api.nvim_buf_get_lines(api.nvim_win_get_buf(left), 0, -1, false))
+        eq(index_buf, api.nvim_win_get_buf(other))
+        eq(original, api.nvim_buf_get_lines(index_buf, 0, -1, false))
+      else
+        expect_diff(original, working)
+      end
+      eq(1, exec_lua('return _G.index_reads'))
+    end)
+  end
+
+  it('does not publish an index preview after leaving the tab during its read', function()
+    local path = helpers.scratch .. '/z.lua'
+    helpers.write_to_file(path, { 'return false' })
+    git('add', 'z.lua')
+    git('commit', '-m', 'Add a second file')
+    helpers.write_to_file(path, { 'return true' })
+    helpers.write_to_file(helpers.test_file, { 'changed' })
+    helpers.edit(helpers.test_file)
+    helpers.wait_for_attach()
+    local source = api.nvim_get_current_win()
+
+    open_diff_command('')
+    local panel = api.nvim_get_current_win()
+    expect_diff({ 'original' }, { 'changed' })
+    pause_index_read('z.lua')
+    exec_lua(function()
+      _G.preview_events = {}
+      local function record(buf, event)
+        if
+          vim.bo[buf].buftype == 'nowrite' and vim.endswith(vim.api.nvim_buf_get_name(buf), 'z.lua')
+        then
+          _G.preview_events[#_G.preview_events + 1] = event
+        end
+      end
+      vim.api.nvim_create_autocmd('FileType', {
+        callback = function(args)
+          record(args.buf, 'FileType')
+        end,
+      })
+      vim.api.nvim_create_autocmd('User', {
+        pattern = 'GitSignsUpdate',
+        callback = function(args)
+          record(args.data.buffer, 'GitSignsUpdate')
+        end,
+      })
+    end)
+
+    select_file('z.lua')
+    helpers.expectf(function()
+      eq(true, exec_lua('return _G.resume_index_read ~= nil'))
+    end)
+    api.nvim_set_current_win(source)
+    resume_index_read()
+    eq({}, exec_lua('return _G.preview_events'))
+    eq(source, api.nvim_get_current_win())
+
+    api.nvim_set_current_win(panel)
+    expect_diff({ 'original' }, { 'changed' })
+  end)
 
   it('retains buffer updates and the queued staging target during a refresh', function()
     local lines = { 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight' }

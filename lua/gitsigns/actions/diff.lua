@@ -175,6 +175,7 @@ end
 --- @field unified? Gitsigns.UnifiedView
 --- @field node? Gitsigns.DiffNode File row used to open this comparison.
 --- @field base? string Base revision when the comparison opened.
+--- @field index_path? string Path of the split's private index buffer.
 
 --- Repository review panel.
 --- @class Gitsigns.DiffPanel
@@ -215,6 +216,12 @@ local function target_mode(entry)
   return entry.worktree_mode or entry.mode
 end
 
+--- @param mode string
+--- @return boolean
+local function has_blob(mode)
+  return mode ~= FileMode.missing and mode ~= FileMode.gitlink
+end
+
 --- Get one side of a file diff, reusing working buffers to preserve unsaved edits.
 --- Missing files, gitlinks, and working-tree symlinks use scratch buffers.
 --- @private
@@ -237,7 +244,7 @@ function DiffPanel:file_buffer(entry, side, section)
   local symlink = worktree and mode == FileMode.symlink
 
   -- Ordinary files use named buffers so edits and native cursor state survive revisits.
-  if mode ~= FileMode.missing and mode ~= FileMode.gitlink and not symlink then
+  if has_blob(mode) and not symlink then
     if worktree then
       local buf = fn.bufadd(file)
       local loaded = api.nvim_buf_is_loaded(buf)
@@ -679,7 +686,7 @@ function DiffPanel:show_buffers(preview, jump, keep_focus)
     and old_row
     and old_row.section.kind == 'unstaged'
   then
-    -- Each index update can produce a new snapshot. Keep only the one in use.
+    -- Release the previous index buffer when switching comparisons.
     self.retained[old_base] = nil
     DiffBuffers.release(old_base)
   end
@@ -762,6 +769,8 @@ function DiffPanel:active_preview()
   local left, right = self.left_win, self.right_win
   if
     not preview
+    or not api.nvim_win_is_valid(self.panel_win)
+    or api.nvim_win_get_buf(self.panel_win) ~= self.buf
     or not api.nvim_win_is_valid(right)
     or api.nvim_win_get_buf(right) ~= preview.right_buf
     or Unified.get_view(right) ~= preview.unified
@@ -781,6 +790,99 @@ function DiffPanel:active_preview()
     return
   end
   return preview
+end
+
+--- Return the index path for a split that can be refreshed in place.
+--- @private
+--- @param node Gitsigns.DiffNode
+--- @return string?
+function DiffPanel:index_path(node)
+  local entry = file_entry(node)
+  local mode = target_mode(entry)
+  if
+    self.diff == 'split'
+    and node.section.kind == 'unstaged'
+    and has_blob(entry.old_mode)
+    and has_blob(mode)
+    and mode ~= FileMode.symlink
+  then
+    return entry.oldpath or entry.path
+  end
+end
+
+--- @private
+--- @param oid string
+--- @param path string
+--- @return integer? buf
+function DiffPanel:find_index_preview_buf(oid, path)
+  local preview = self.preview
+  if
+    preview
+    and preview.index_path == path
+    and preview.node
+    and file_entry(preview.node).old_oid == oid
+    and preview.base_buf
+    and api.nvim_buf_is_loaded(preview.base_buf)
+  then
+    return preview.base_buf
+  end
+end
+
+--- @param buf integer
+--- @return boolean
+local function can_update_index(buf)
+  local bo = vim.bo[buf]
+  return not bo.modifiable and not bo.modified and #fn.win_findbuf(buf) == 1
+end
+
+--- @private
+--- @async
+--- @param preview Gitsigns.DiffPreview
+--- @param current Gitsigns.DiffNode
+function DiffPanel:refresh_file(preview, current)
+  local prev = assert(preview.node)
+  local old_entry, entry = file_entry(prev), file_entry(current)
+  local path = self:index_path(current)
+  local buf = preview.base_buf
+  if
+    not path
+    or preview.index_path ~= path
+    or not buf
+    or prev.key ~= current.key
+    or old_entry.old_mode ~= entry.old_mode
+    or target_mode(old_entry) ~= target_mode(entry)
+  then
+    self:open_file('diff', current, true, true)
+    return
+  end
+
+  local blob = diffthis.read_index_blob(self.repo, entry.old_oid, path)
+  if not blob or self:active_preview() ~= preview then
+    return
+  end
+  if not can_update_index(buf) then
+    local replacement = diffthis.create_index_preview(blob)
+    if not api.nvim_buf_is_valid(replacement) or self:active_preview() ~= preview then
+      DiffBuffers.discard(replacement, true)
+      return
+    end
+
+    self:retain(replacement, true)
+    self:show_buffers({
+      right_buf = preview.right_buf,
+      base_buf = replacement,
+      node = current,
+      base = self.base,
+      index_path = blob.path,
+    }, nil, true)
+    return
+  end
+
+  diffthis.update_index_preview(buf, blob)
+  preview.node = current
+  if self:active_preview() == preview then
+    api.nvim_win_call(self.right_win, vim.cmd.diffupdate)
+  end
 end
 
 --- Reload the tree, restoring the displayed file, selected node, and closed folds.
@@ -866,7 +968,7 @@ function DiffPanel:refresh()
     or prev_section ~= current.section.kind
     or file_versions_changed(file_entry(prev), entry)
   then
-    self:open_file('diff', current, true, true)
+    self:refresh_file(preview, current)
     return
   end
 
@@ -916,7 +1018,9 @@ end
 --- @param refresh? boolean
 --- @return boolean
 function DiffPanel:can_open_file(refresh)
-  if not api.nvim_win_is_valid(self.panel_win) then
+  if
+    not api.nvim_win_is_valid(self.panel_win) or api.nvim_win_get_buf(self.panel_win) ~= self.buf
+  then
     return false
   end
 
@@ -965,10 +1069,24 @@ function DiffPanel:open_file(how, node, keep_focus, refresh)
 
   local old_buf, old_created, old_loaded
 
+  local index_path = compare and self:index_path(node) or nil
+
   -- A new single-buffer view still needs the base to locate its first change.
   local read_base = compare and (show_diff or (not refresh and not loaded))
   if buf and read_base then
-    old_buf, old_created, old_loaded = self:file_buffer(entry, 'base', section)
+    if index_path then
+      old_buf = self:find_index_preview_buf(entry.old_oid, index_path)
+      if old_buf then
+        old_loaded = true
+      else
+        local blob = diffthis.read_index_blob(self.repo, entry.old_oid, index_path)
+        if blob and api.nvim_buf_is_valid(buf) and self:can_open_file(refresh) then
+          old_buf, old_created = diffthis.create_index_preview(blob), true
+        end
+      end
+    else
+      old_buf, old_created, old_loaded = self:file_buffer(entry, 'base', section)
+    end
   end
 
   -- Discard newly created buffers when a read or its destination is invalid.
@@ -1004,7 +1122,13 @@ function DiffPanel:open_file(how, node, keep_focus, refresh)
     end
   end
 
-  local preview = { right_buf = buf, base_buf = old_buf, node = node, base = self.base }
+  local preview = {
+    right_buf = buf,
+    base_buf = old_buf,
+    node = node,
+    base = self.base,
+    index_path = index_path,
+  }
   if not self:show_buffers(preview, not refresh and not loaded, keep_focus) then
     return
   end
