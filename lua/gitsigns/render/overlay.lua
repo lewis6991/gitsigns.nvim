@@ -103,4 +103,25 @@ function M.add_word_diff_layers(lines, regions, region_hl, priority, opts)
   return lines
 end
 
+--- Project captured layers onto real buffer rows. Virtual-line renderers use
+--- the same layers through render.virt instead.
+--- @param buf integer
+--- @param ns integer
+--- @param lines table<integer, Gitsigns.CapturedLine>
+--- @param rows? table<integer, integer> One-based source-to-destination rows.
+function M.apply(buf, ns, lines, rows)
+  for lnum, line in pairs(lines) do
+    local row = rows and rows[lnum] or (not rows and lnum or nil)
+    if row then
+      for _, layer in ipairs(line.layers) do
+        vim.api.nvim_buf_set_extmark(buf, ns, row - 1, layer.start_col, {
+          end_col = layer.end_col,
+          hl_group = layer.hl_group,
+          priority = layer.priority,
+        })
+      end
+    end
+  end
+end
+
 return M

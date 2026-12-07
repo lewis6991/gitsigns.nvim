@@ -1,5 +1,6 @@
 local async = require('gitsigns.async')
 local cache = require('gitsigns.cache').cache
+local Sources = require('gitsigns.diff_sources')
 local git = require('gitsigns.git')
 local git_diff = require('gitsigns.git.diff')
 local diffthis = require('gitsigns.actions.diffthis')
@@ -13,7 +14,6 @@ local FileMode = git.FileMode
 local Repo = git.Repo
 local api = vim.api
 local fn = vim.fn
-local uv = vim.uv
 
 --- @alias Gitsigns.DiffAction 'diff'|'navigate'|'target'|'base'|'stage'|'unstage'|'toggle'|'refresh'
 
@@ -49,7 +49,6 @@ local uv = vim.uv
 --- @field preview? Gitsigns.DiffPreview Comparison last opened by the panel.
 --- @field file? boolean Whether the displayed view is a file comparison.
 --- @field tree Gitsigns.FileTree
---- @field scratch table<string, integer>
 --- @field retained table<integer, Gitsigns.BufferHandle>
 --- @field active_action? Gitsigns.DiffAction|'diff_keep_focus'
 --- @field pending_refresh? boolean
@@ -64,14 +63,9 @@ local function target_mode(entry)
   return entry.worktree_mode or entry.after.mode
 end
 
---- @param mode string
---- @return boolean
-local function has_blob(mode)
-  return mode ~= FileMode.missing and mode ~= FileMode.gitlink
-end
-
---- Get one side of a file diff, reusing working buffers to preserve unsaved edits.
---- Missing files, gitlinks, and working-tree symlinks use scratch buffers.
+--- Open the panel's preview without changing the comparison endpoints.
+--- A staged row previews the live working file. Unstaged bases are immutable
+--- index blobs, so a later staging operation cannot rewrite an existing view.
 --- @private
 --- @async
 --- @param entry Gitsigns.DiffEntry
@@ -79,93 +73,16 @@ end
 --- @param section? Gitsigns.DiffSectionKind
 --- @return Gitsigns.BufferHandle?
 function DiffPanel:file_buffer(entry, side, section)
-  local repo = self.repo
-  local is_base = side == 'base'
-  local from_index = is_base and section == 'unstaged'
-  local revision = from_index and entry.before.oid or self[side]
-  local mode = is_base and entry.before.mode or target_mode(entry)
-  local path = is_base and entry.before.path or entry.path
-  local file = repo.toplevel .. '/' .. path
-  local worktree = not is_base and not revision
-  local symlink = worktree and mode == FileMode.symlink
-
-  -- Ordinary files use named buffers so edits and native cursor state survive revisits.
-  if has_blob(mode) and not symlink then
-    if worktree then
-      local buf = fn.bufadd(file)
-      local loaded = api.nvim_buf_is_loaded(buf)
-
-      fn.bufload(buf)
-      vim.bo[buf].buflisted = true
-      return DiffBuffers.hold(buf, false, loaded)
-    end
-
-    if from_index then
-      return DiffBuffers.blob(repo, entry.before.oid, path)
-    end
-
-    return DiffBuffers.revision(repo, assert(revision), path)
+  local source = side == 'base' and entry.before or entry.after
+  if side == 'target' and section == 'staged' then
+    source = Sources.worktree(entry.path, target_mode(entry))
+    source.oid = entry.after.mode == FileMode.gitlink and entry.after.oid or '(unknown)'
   end
-
-  -- Special file types need synthetic contents, retained for the same review lifetime.
-  local key = table.concat({ revision or '', mode, path }, '\0')
-  local bufnr = self.scratch[key] --- @type integer?
-  if bufnr and api.nvim_buf_is_loaded(bufnr) and not worktree then
-    return DiffBuffers.hold(bufnr, false, true)
-  end
-
-  local text = {} --- @type string[]
-
-  -- Submodules appear in Git's file list as gitlinks (mode 160000). Represent
-  -- each side as a "Subproject commit <oid>" line so Neovim's file diff shows
-  -- which commit the submodule moved from and to.
-  if mode == FileMode.gitlink then
-    local oid = is_base and entry.before.oid
-      or (entry.after.mode == FileMode.gitlink and entry.after.oid or '(unknown)')
-    if worktree then
-      local subrepo = Repo.get(file)
-      if subrepo then
-        if subrepo.toplevel == file then
-          local head, _, code = subrepo:command(
-            { 'rev-parse', '--verify', 'HEAD' },
-            { ignore_error = true }
-          )
-          oid = code == 0 and assert(head[1]) or '(unborn)'
-        end
-        subrepo:unref()
-      end
-    end
-
-    text = { 'Subproject commit ' .. oid }
-  elseif symlink then
-    -- Git compares the link target, not the contents of the file it points to.
-    local link = uv.fs_readlink(file)
-    if not link then
-      return
-    end
-    text = vim.split(link, '\n', { plain = true })
-  end
-
-  local created = not bufnr or not api.nvim_buf_is_valid(bufnr)
-  local loaded = not created and api.nvim_buf_is_loaded(assert(bufnr))
-  if created then
-    bufnr = api.nvim_create_buf(false, true)
-    self.scratch[key] = bufnr
-    vim.bo[bufnr].bufhidden = 'wipe'
-    vim.bo[bufnr].endofline = false
-  end
-
-  -- Working-tree symlinks and gitlinks can change while their buffers stay loaded.
-  -- Leave unchanged text alone so revisits preserve the buffer's cursor state.
-  assert(bufnr)
-  if not loaded or not vim.deep_equal(api.nvim_buf_get_lines(bufnr, 0, -1, false), text) then
-    vim.bo[bufnr].modifiable = true
-    api.nvim_buf_set_lines(bufnr, 0, -1, false, text)
-    vim.bo[bufnr].modifiable = false
-    vim.bo[bufnr].modified = false
-  end
-
-  return DiffBuffers.hold(bufnr, created, loaded)
+  return DiffBuffers.open(
+    self.repo,
+    source,
+    { follow_revision = not (side == 'base' and section == 'unstaged') }
+  )
 end
 
 --- Show a commit message or file diff beside the panel, recreating closed splits.
@@ -248,6 +165,9 @@ function DiffPanel:show_buffers(preview, jump, keep_focus)
   if previous and old_row then
     if old_row.section == 'unstaged' then
       self:release_preview_buffer(previous.base_buf, preview)
+    end
+    if Sources.is_special(target_mode(file_entry(old_row)), not self.target) then
+      self:release_preview_buffer(previous.right_buf, preview)
     end
   end
   return true
@@ -337,15 +257,13 @@ end
 --- @return string?
 function DiffPanel:index_path(node)
   local entry = file_entry(node)
-  local mode = target_mode(entry)
   if
     self.diff == 'split'
     and node.section == 'unstaged'
-    and has_blob(entry.before.mode)
-    and has_blob(mode)
-    and mode ~= FileMode.symlink
+    and not Sources.is_special(entry.before.mode, false)
+    and not Sources.is_special(target_mode(entry), true)
   then
-    return entry.oldpath or entry.path
+    return entry.before.path
   end
 end
 
@@ -470,10 +388,7 @@ function DiffPanel:refresh()
 
   if target_mode(entry) == FileMode.symlink then
     -- Git can report the same zero OID after the working link target changes.
-    local ref = self:file_buffer(entry, 'target')
-    if ref then
-      ref:release()
-    end
+    self:open_file('diff', current, true, true)
   end
   preview.node = current
 end
@@ -852,7 +767,7 @@ local function toggle_unified(panel)
   async.run(panel.run_action, panel, 'diff', true):raise_on_error()
 end
 
---- Create a per-file controller. It owns repo, watchers, previews, and buffers.
+--- Create a per-file controller. It owns repo, watchers, previews, and handles.
 --- The file tree owns only its UI resources.
 --- @param context Gitsigns.DiffPanelContext
 --- @param comparison Gitsigns.DiffComparison
@@ -873,7 +788,6 @@ local function create_panel(context, comparison)
     on_close = context.on_close,
     tab = tab,
     right_win = right_win,
-    scratch = {},
     retained = {},
   }, DiffPanel) --[[@as Gitsigns.DiffPanel]]
   self.tree = FileTree.open({
@@ -942,24 +856,50 @@ local function get_repo()
   return Repo.get(dir)
 end
 
---- Open a repository diff panel.
+--- Open a repository diff panel or a continuous patch.
 --- @async
 --- @param revision? string Commit or revision range; nil shows staged and unstaged changes.
 --- @param paths? string[] Git pathspecs, relative to the current directory in the repository.
 --- @param show_commit? boolean Compare a commit with its first parent.
 --- @param opts? Gitsigns.DiffPanelOpts
 return function(revision, paths, show_commit, opts)
-  local diff = opts and (opts.diff or (opts.unified and 'unified')) or 'split'
+  local patch = opts and opts.patch
+  local diff = opts and (opts.diff or (opts.unified and 'unified'))
+    or (patch and 'unified' or 'split')
   if diff ~= 'none' and diff ~= 'split' and diff ~= 'unified' then
     message.error('Invalid diff mode: %s (expected none, split, or unified)', tostring(diff))
     return
   end
+  if patch and diff == 'none' then
+    message.error('Invalid patch layout: none (expected split or unified)')
+    return
+  end
 
   local source_win = api.nvim_get_current_win()
+  local source_buf = api.nvim_get_current_buf()
   local cwd = fn.getcwd()
   local repo, err = get_repo()
   if not repo then
     message.error(err or 'Not in a Git repository')
+    return
+  end
+
+  if patch then
+    local ok, patch_err = pcall(
+      require('gitsigns.actions.diff_patch').open,
+      repo,
+      revision,
+      paths,
+      cwd,
+      show_commit,
+      source_win,
+      source_buf,
+      diff == 'split'
+    )
+    repo:unref()
+    if not ok then
+      message.error('%s', patch_err)
+    end
     return
   end
 

@@ -163,6 +163,32 @@ describe('inline preview', function()
     cleanup()
   end)
 
+  it('word diff highlights a changed line next to an insertion', function()
+    setup_test_repo({ test_file_text = { 'local timeout = 30' } })
+    local config = vim.deepcopy(test_config)
+    config.word_diff = true
+    config.diff_opts = { internal = true }
+    setup_gitsigns(config)
+    edit(test_file)
+
+    local screen = require('nvim-test.screen').new(55, 10)
+    screen:attach()
+    finally(function()
+      screen:detach()
+    end)
+    local bg = 0x432100
+    exec_lua(function(color)
+      vim.api.nvim_set_hl(0, 'GitSignsChangeLnInline', { bg = color })
+      vim.api.nvim_buf_set_lines(0, 0, -1, false, { '-- Network settings', 'local timeout = 60' })
+    end, bg)
+
+    -- With line matching off for the buffer diff, this is one unequal hunk.
+    screen:expect(function()
+      local grid = screen:get_snapshot({ C = { background = bg } }).grid
+      eq(true, grid:find('timeout = {C:6}0', 1, true) ~= nil, grid)
+    end)
+  end)
+
   it('word diff aligns highlights after multibyte characters', function()
     setup_test_repo({ test_file_text = { 'unchanged', 'éx' } })
     local config = vim.deepcopy(test_config)

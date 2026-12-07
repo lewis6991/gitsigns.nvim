@@ -67,6 +67,38 @@ local function git_output(...)
   return helpers.fn.systemlist(vim.list_extend({ 'git', '-C', helpers.scratch }, { ... }))
 end
 
+--- @param args? string
+local function open_patch(args)
+  api.nvim_command('Gitsigns diff --patch ' .. (args or ''))
+  helpers.expectf(function()
+    eq(
+      'gitsigns-patch',
+      exec_lua('return vim.bo.filetype'),
+      api.nvim_exec2('messages', { output = true }).output
+    )
+  end)
+end
+
+--- @param title string
+--- @param buf? integer
+--- @return integer
+local function expect_patch_file(title, buf)
+  local anchor
+  helpers.expectf(function()
+    local ns = api.nvim_get_namespaces().gitsigns_patch_header
+    for _, mark in ipairs(api.nvim_buf_get_extmarks(buf or 0, ns, 0, -1, { details = true })) do
+      for _, line in ipairs(mark[4].virt_lines or {}) do
+        if line[1][1] == title then
+          anchor = mark[2] + 1
+          return
+        end
+      end
+    end
+    error('Missing patch header: ' .. title)
+  end)
+  return assert(anchor)
+end
+
 --- Pause one blob read until the test resumes it.
 --- @param object string
 local function pause_blob_read(object)
@@ -85,6 +117,54 @@ local function pause_blob_read(object)
   end, git_output('rev-parse', object)[1])
 end
 
+--- @param win integer
+--- @return string?
+local function patch_context(win)
+  local title = exec_lua(function(target)
+    local pos = vim.api.nvim_win_get_position(target)
+    for _, candidate in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      local config = vim.api.nvim_win_get_config(candidate)
+      if config.relative == 'editor' and config.row == pos[1] and config.col == pos[2] + 1 then
+        local buf = vim.api.nvim_win_get_buf(candidate)
+        return vim.api.nvim_buf_get_lines(buf, 0, 1, true)[1]
+      end
+    end
+  end, win)
+  return title
+end
+
+--- @param win integer
+--- @param title string
+local function expect_patch_context(win, title)
+  local text = patch_context(win)
+  eq(vim.trim(title), text and vim.trim(text))
+end
+
+--- @param win integer
+--- @param lnum integer
+--- @return string
+local function patch_gutter(win, lnum)
+  return exec_lua(function(target, line)
+    return vim.api.nvim_eval_statusline(vim.wo[target].statuscolumn, {
+      winid = target,
+      use_statuscol_lnum = line,
+    }).str
+  end, win, lnum)
+end
+
+--- @param win integer
+--- @return integer
+local function other_patch_win(win)
+  return assert(exec_lua(function(current)
+    for _, candidate in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      local buf = vim.api.nvim_win_get_buf(candidate)
+      if candidate ~= current and vim.bo[buf].filetype == 'gitsigns-patch' then
+        return candidate
+      end
+    end
+  end, win))
+end
+
 --- @return table
 local function diff_state()
   return exec_lua(function()
@@ -97,7 +177,10 @@ local function diff_state()
       if vim.wo[win].diff then
         local buf = vim.api.nvim_win_get_buf(win)
         result[#result + 1] = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-        if vim.bo[buf].buftype ~= '' then
+        local buftype = vim.bo[buf].buftype
+        if buftype == 'acwrite' then
+          assert(vim.api.nvim_buf_get_name(buf):match('^gitsigns://.+//:0:'))
+        elseif buftype ~= '' then
           assert(not vim.bo[buf].modifiable)
         end
       end
@@ -134,7 +217,7 @@ local function diffstat(panel)
         for _, chunk in ipairs(opts.virt_text) do
           text = text .. chunk[1]
         end
-        stats[#stats + 1] = text
+        stats[#stats + 1] = vim.trim(text)
       end
     end
     return stats
@@ -239,6 +322,1248 @@ describe('diff panel', function()
     helpers.setup_gitsigns(helpers.test_config)
     helpers.setup_test_repo({ test_file_text = { 'original' } })
     api.nvim_set_current_dir(helpers.scratch)
+  end)
+
+  it('includes saved untracked files in both review views', function()
+    helpers.write_to_file(helpers.scratch .. '/new.txt', { 'new file' })
+    open_diff()
+    eq({ 'Unstaged', ' ? new.txt' }, panel_rows(0))
+    helpers.feed('q')
+
+    open_patch()
+    eq({ '', 'new file' }, api.nvim_buf_get_lines(0, 0, -1, false))
+  end)
+
+  it('opens patch content when filetype detection is unavailable', function()
+    local path = 'sample.unknown-extension'
+    helpers.write_to_file(helpers.scratch .. '/' .. path, { 'before' })
+    git('add', path)
+    git('commit', '-m', 'Track an unknown file type')
+    helpers.write_to_file(helpers.scratch .. '/' .. path, { 'after' })
+    exec_lua(function()
+      vim.cmd('filetype off')
+      vim.g.ft_ignore_pat = nil
+    end)
+
+    open_patch()
+    eq({ '', 'before', 'after' }, api.nvim_buf_get_lines(0, 0, -1, false))
+    helpers.feed('<CR>')
+    expect_diff({ 'before' }, { 'after' })
+  end)
+
+  for _, action in ipairs({ 'wiped', 'unloaded' }) do
+    it(
+      'keeps the patch open if a buffer is ' .. action .. ' while reading its full diff',
+      function()
+        helpers.write_to_file(helpers.test_file, { 'changed' })
+        open_patch('HEAD')
+        local patch = api.nvim_get_current_buf()
+        local tabs = api.nvim_list_tabpages()
+
+        exec_lua(function(unload)
+          vim.api.nvim_create_autocmd('BufReadPost', {
+            pattern = 'dummy.txt',
+            once = true,
+            callback = function()
+              for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+                local name = vim.api.nvim_buf_get_name(buf)
+                if vim.startswith(name, 'gitsigns://') and vim.endswith(name, ':dummy.txt') then
+                  vim.api.nvim_buf_delete(buf, { force = true, unload = unload })
+                  vim.g.removed_patch_base = true
+                  break
+                end
+              end
+            end,
+          })
+        end, action == 'unloaded')
+
+        helpers.feed('<CR>')
+        helpers.expectf(function()
+          eq(true, exec_lua('return vim.g.removed_patch_base'))
+          eq(tabs, api.nvim_list_tabpages())
+          eq(patch, api.nvim_get_current_buf())
+        end)
+
+        helpers.feed('<CR>')
+        expect_diff({ 'original' }, { 'changed' })
+      end
+    )
+  end
+
+  for _, case in ipairs({
+    { event = 'TabNew', view = 'patch' },
+    { event = 'TabNew', view = 'full file diff' },
+    { event = 'TabNewEntered', view = 'patch' },
+    { event = 'TabNewEntered', view = 'full file diff' },
+  }) do
+    local event, view = case.event, case.view
+    it('restores the previous tab when ' .. event .. ' fails for the ' .. view, function()
+      helpers.write_to_file(helpers.test_file, { 'changed' })
+      if view == 'full file diff' then
+        open_patch('HEAD')
+      end
+      local win = api.nvim_get_current_win()
+      local tabs = api.nvim_list_tabpages()
+
+      exec_lua(function(event_name)
+        vim.api.nvim_create_autocmd(event_name, {
+          once = true,
+          callback = function()
+            error('Failed in ' .. event_name .. ' hook')
+          end,
+        })
+      end, event)
+      if view == 'patch' then
+        api.nvim_command('Gitsigns diff --patch HEAD')
+      else
+        helpers.feed('<CR>')
+      end
+
+      helpers.expectf(function()
+        local messages = api.nvim_exec2('messages', { output = true }).output
+        assert(messages:find('Failed in ' .. event .. ' hook', 1, true), messages)
+        eq(tabs, api.nvim_list_tabpages())
+        eq(win, api.nvim_get_current_win())
+      end)
+    end)
+  end
+
+  it('shows executable-bit changes in patch headers', function()
+    if helpers.fn.has('win32') == 1 then
+      helpers.pending('requires executable file mode support')
+    end
+    git('config', 'core.filemode', 'true')
+    assert(vim.uv.fs_chmod(helpers.test_file, assert(tonumber('755', 8))))
+
+    open_patch()
+    expect_patch_file('  dummy.txt  ·  mode 100644 → 100755')
+    helpers.feed('q')
+
+    git('add', 'dummy.txt')
+    open_patch()
+    expect_patch_file('  dummy.txt  ·  Staged  ·  mode 100644 → 100755')
+  end)
+
+  it('shows patch keys from unified and split patch buffers', function()
+    helpers.write_to_file(helpers.test_file, { 'changed' })
+    for _, layout in ipairs({ 'unified', 'split' }) do
+      open_patch('--diff=' .. layout)
+      local right = api.nvim_get_current_win()
+      local panes = layout == 'split' and { right, other_patch_win(right) } or { right }
+      for _, win in ipairs(panes) do
+        api.nvim_set_current_win(win)
+        local view = helpers.fn.winsaveview()
+        helpers.feed('g?')
+        local help = api.nvim_get_current_win()
+        eq(true, api.nvim_win_get_config(help).relative ~= '')
+        local lines = api.nvim_buf_get_lines(0, 0, -1, false)
+        eq('Patch buffer', lines[1])
+        eq(true, table.concat(lines, '\n'):find('Open full file diff', 1, true) ~= nil)
+        helpers.feed('g?')
+        eq(false, api.nvim_win_is_valid(help))
+        eq(win, api.nvim_get_current_win())
+        eq(view, helpers.fn.winsaveview())
+      end
+      helpers.feed('q')
+    end
+  end)
+
+  it('shows rich file patches in one viewport and opens the full native diff', function()
+    local first = helpers.scratch .. '/a.lua'
+    local second = helpers.scratch .. '/b.vim'
+    local lua_lines, vim_lines = {}, {}
+    for i = 1, 36 do
+      lua_lines[i] = ('local a%d = %d'):format(i, i)
+      vim_lines[i] = ('let b%d = %d'):format(i, i)
+    end
+    helpers.write_to_file(first, lua_lines)
+    helpers.write_to_file(second, vim_lines)
+    git('add', '.')
+    git('commit', '-m', 'Add two source files')
+    lua_lines[35] = 'local a35 = 99'
+    vim_lines[2] = 'let b2 = 99'
+    helpers.write_to_file(first, lua_lines)
+    helpers.write_to_file(second, vim_lines)
+
+    local working = exec_lua(function(path)
+      local buf = vim.fn.bufadd(path)
+      vim.fn.bufload(buf)
+      vim.treesitter.stop(buf)
+      vim.api.nvim_buf_set_lines(buf, 35, 36, false, { 'let b36 = 123' })
+      vim.api.nvim_buf_set_lines(buf, 0, 0, false, { '" Unsaved opening comment' })
+      vim.keymap.set('n', 'q', '<Nop>', { buffer = buf, desc = 'User mapping' })
+      return buf
+    end, second)
+    local source = api.nvim_get_current_win()
+    open_patch()
+    local patch = api.nvim_get_current_buf()
+    eq('Patch', helpers.fn.fnamemodify(api.nvim_buf_get_name(patch), ':t'))
+    eq(false, exec_lua('return vim.bo.modifiable'))
+    eq('local a1 = 1', api.nvim_get_current_line())
+    helpers.feed('j')
+    eq(true, helpers.fn.foldclosed(helpers.fn.line('.')) > 0)
+    helpers.feed('zo')
+    eq(-1, helpers.fn.foldclosed(helpers.fn.line('.')))
+    helpers.feed('zc')
+
+    local first_header = expect_patch_file('  a.lua')
+    local second_header = expect_patch_file('  b.vim')
+    helpers.feed(('%dGza'):format(first_header))
+    eq(second_header - 1, helpers.fn.foldclosedend(first_header))
+    helpers.feed(']f')
+    eq('let b1 = 1', api.nvim_get_current_line())
+    helpers.feed('[f')
+    eq(first_header, helpers.fn.line('.'))
+    eq(first_header, helpers.fn.foldclosed(first_header))
+    helpers.feed('za')
+    eq(-1, helpers.fn.foldclosed(first_header))
+    eq(first_header + 1, helpers.fn.foldclosed(first_header + 1))
+
+    -- Both changed files are visible across the boundary in the same buffer.
+    helpers.feed(']f')
+    eq('let b1 = 1', api.nvim_get_current_line())
+    helpers.feed('k')
+    eq('local a36 = 36', api.nvim_get_current_line())
+    eq(true, helpers.fn.line('w$') > second_header)
+    helpers.feed('j')
+    eq('let b1 = 1', api.nvim_get_current_line())
+    eq(patch, api.nvim_get_current_buf())
+
+    local decorations = exec_lua(function()
+      local ret = {}
+      for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(0, -1, 0, -1, { details = true })) do
+        local details = mark[4]
+        local group = details.hl_group or details.line_hl_group or details.sign_hl_group
+        if group then
+          ret[group] = true
+        end
+      end
+      return ret
+    end)
+    eq(true, decorations['@keyword.lua'])
+    eq(true, decorations['@keyword.vim'])
+    eq(true, decorations.DiffDelete)
+    eq(true, decorations.GitSignsChange)
+
+    helpers.feed('/^let b2 = 99$<CR>zt')
+    local review_win = api.nvim_get_current_win()
+    local row = api.nvim_win_get_cursor(review_win)[1]
+    local words = {}
+    local marks = api.nvim_buf_get_extmarks(patch, -1, { row - 2, 0 }, { row - 1, -1 }, {
+      details = true,
+    })
+    for _, mark in ipairs(marks) do
+      if mark[4].hl_group == 'DiffText' then
+        local text = api.nvim_buf_get_lines(patch, mark[2], mark[2] + 1, true)[1]
+        words[#words + 1] = text:sub(mark[3] + 1, mark[4].end_col)
+      end
+    end
+    eq({ '2', '99' }, words)
+    eq('2', patch_gutter(review_win, row - 1):match('(%d+)%s*$'))
+    eq('2', patch_gutter(review_win, row):match('(%d+)%s*$'))
+    helpers.expectf(function()
+      expect_patch_context(review_win, '  b.vim')
+    end)
+    helpers.feed('<CR>')
+    local live_lines = vim.deepcopy(vim_lines)
+    live_lines[36] = 'let b36 = 123'
+    table.insert(live_lines, 1, '" Unsaved opening comment')
+    expect_diff(
+      vim.list_extend({ 'let b1 = 1', 'let b2 = 2' }, vim.list_slice(vim_lines, 3)),
+      live_lines
+    )
+    eq(working, api.nvim_get_current_buf())
+    eq(false, exec_lua('return vim.b.ts_highlight == true'))
+    eq('let b2 = 99', api.nvim_get_current_line())
+    eq(3, helpers.fn.line('.'))
+    helpers.feed('G')
+    eq('let b36 = 123', api.nvim_get_current_line())
+    helpers.feed('q')
+    eq(patch, api.nvim_get_current_buf())
+    eq('let b2 = 99', api.nvim_get_current_line())
+    helpers.feed('q')
+    eq(source, api.nvim_get_current_win())
+    helpers.expectf(function()
+      eq(false, api.nvim_buf_is_valid(patch))
+    end)
+    eq('let b36 = 123', api.nvim_buf_get_lines(working, 36, 37, true)[1])
+    eq(
+      { true, 'User mapping' },
+      exec_lua(function(buf)
+        return vim.api.nvim_buf_call(buf, function()
+          return { vim.bo.modified, vim.fn.maparg('q', 'n', false, true).desc }
+        end)
+      end, working)
+    )
+  end)
+
+  it('shows which side of the patch lacks a final newline', function()
+    local added = helpers.scratch .. '/add-eol.txt'
+    local removed = helpers.scratch .. '/remove-eol.txt'
+    helpers.write_to_file(added, { 'same text' }, { trailing_newline = false })
+    helpers.write_to_file(removed, { 'same text' })
+    git('add', '.')
+    git('commit', '-m', 'Track files with and without final newlines')
+    helpers.write_to_file(added, { 'same text' })
+    helpers.write_to_file(removed, { 'same text' }, { trailing_newline = false })
+
+    --- @param buf integer
+    --- @return [integer, string][]
+    local function notes_below_lines(buf)
+      local notes = {} --- @type [integer, string][]
+      for _, mark in ipairs(api.nvim_buf_get_extmarks(buf, -1, 0, -1, { details = true })) do
+        local details = mark[4]
+        if not details.virt_lines_above then
+          for _, line in ipairs(details.virt_lines or {}) do
+            notes[#notes + 1] = { mark[2] + 1, line[1][1] }
+          end
+        end
+      end
+      return notes
+    end
+
+    local note = '\\ No newline at end of file'
+    open_patch()
+    expect_patch_file('  remove-eol.txt')
+    eq({ { 2, note }, { 5, note } }, notes_below_lines(api.nvim_get_current_buf()))
+    helpers.feed('q')
+
+    open_patch('--diff=split')
+    expect_patch_file('  remove-eol.txt')
+    local right = api.nvim_get_current_win()
+    local left = other_patch_win(right)
+    eq({ { 2, note }, { 3, '' } }, notes_below_lines(api.nvim_win_get_buf(left)))
+    eq({ { 2, '' }, { 3, note } }, notes_below_lines(api.nvim_win_get_buf(right)))
+  end)
+
+  it('compares CRLF working files using Git line-ending conversion', function()
+    git('config', 'core.autocrlf', 'true')
+    local path = helpers.scratch .. '/dos.txt'
+    helpers.write_to_file(path, { 'first', 'before', 'last' })
+    git('add', 'dos.txt')
+    git('commit', '-m', 'Track the text file')
+    helpers.write_to_file(path, { 'first', 'after', 'last' }, { newline = '\r\n' })
+
+    open_patch()
+    eq({ '', 'first', 'before', 'after', 'last' }, api.nvim_buf_get_lines(0, 0, -1, false))
+    helpers.feed(']c')
+    eq('before', api.nvim_get_current_line())
+  end)
+
+  it('normalizes mixed line endings before finding patch hunks', function()
+    helpers.write_to_file(helpers.scratch .. '/.gitattributes', { '*.txt text' })
+    helpers.write_to_file(helpers.test_file, { 'first', 'before', 'last' })
+    git('add', '.')
+    git('commit', '-m', 'Track normalized text')
+    helpers.write_to_file(helpers.test_file, { 'first\r', 'after', 'last' })
+
+    open_patch()
+    eq({ '', 'first\r', 'before', 'after', 'last' }, api.nvim_buf_get_lines(0, 0, -1, false))
+    helpers.feed(']c')
+    eq('before', api.nvim_get_current_line())
+  end)
+
+  it('aligns split patch context around ignored blank lines', function()
+    api.nvim_command('set diffopt+=iblank')
+    helpers.write_to_file(helpers.test_file, { 'top', 'one', 'two', 'three', 'old', 'bottom' })
+    git('commit', '-am', 'Track the file to review')
+    helpers.write_to_file(helpers.test_file, { 'top', '', 'one', 'two', 'three', 'new', 'bottom' })
+
+    open_patch('--diff=split')
+    local right = api.nvim_get_current_win()
+    local left = other_patch_win(right)
+    eq(
+      { '', 'top', '', 'one', 'two', 'three', 'old', 'bottom' },
+      api.nvim_buf_get_lines(api.nvim_win_get_buf(left), 0, -1, false)
+    )
+    eq(
+      { '', 'top', '', 'one', 'two', 'three', 'new', 'bottom' },
+      api.nvim_buf_get_lines(0, 0, -1, false)
+    )
+    helpers.feed(']c')
+    eq('new', api.nvim_get_current_line())
+  end)
+
+  it('shows a long file path and its diffstat across both patch panes', function()
+    local screen = require('nvim-test.screen').new(100, 16)
+    screen:attach()
+    finally(function()
+      screen:detach()
+    end)
+    local path = 'src/long-directory/another-directory/review-file.txt'
+    helpers.write_to_file(helpers.scratch .. '/' .. path, { 'before' })
+    git('add', path)
+    git('commit', '-m', 'Track the file to review')
+    helpers.write_to_file(helpers.scratch .. '/' .. path, { 'after' })
+
+    open_patch('--diff=split')
+    local right = api.nvim_get_current_win()
+    local left = other_patch_win(right)
+    eq(true, #path > api.nvim_win_get_width(left))
+    local top = api.nvim_win_get_position(left)[1] + 1
+    local heading = vim.pesc(path) .. '[^\n]*%+1 %-1'
+    --- @param row integer
+    local function expect_heading_at(row)
+      screen:expect(function()
+        local line = screen:render(false, {})[row]
+        eq(true, line:find(heading) ~= nil, line)
+        eq(nil, line:find('^', 1, true), line)
+      end)
+    end
+    eq('after', api.nvim_get_current_line())
+    screen:expect({ any = 'Unstaged changes[^\n]*%+1 %-1' })
+    expect_heading_at(top + 4)
+    screen:expect(function()
+      local line = screen:render(false, {})[top + 6]
+      eq(true, line:find('before.*after') ~= nil, line)
+    end)
+    helpers.feed('4<C-E>')
+    expect_heading_at(top)
+    helpers.expectf(function()
+      eq(
+        { 1, 1 },
+        exec_lua(function(wins)
+          return vim.tbl_map(function(win)
+            return vim.api.nvim_win_call(win, vim.fn.winsaveview).topfill
+          end, wins)
+        end, { left, right })
+      )
+    end)
+  end)
+
+  it('draws the first patch header separator across both panes', function()
+    local screen = require('nvim-test.screen').new(100, 16)
+    screen:attach()
+    finally(function()
+      screen:detach()
+    end)
+    helpers.write_to_file(helpers.test_file, { 'changed' })
+
+    open_patch('HEAD --diff=split')
+    local right = api.nvim_get_current_win()
+    local left = other_patch_win(right)
+    local top = api.nvim_win_get_position(left)[1] + 1
+    local width = api.nvim_win_get_width(left) + api.nvim_win_get_width(right)
+    local separator = string.rep('─', width)
+    screen:expect(function()
+      local lines = screen:render(false, {})
+      eq(true, lines[top + 1]:find('dummy.txt', 1, true) ~= nil, lines[top + 1])
+      eq(true, lines[top]:find(separator, 1, true) ~= nil, lines[top])
+      eq(true, lines[top + 2]:find(separator, 1, true) ~= nil, lines[top + 2])
+    end)
+  end)
+
+  it('keeps the first section banner visible when scrolling or jumping to the top', function()
+    local screen = require('nvim-test.screen').new(100, 16)
+    screen:attach()
+    finally(function()
+      screen:detach()
+    end)
+    local banner_bg = 0x203850
+    exec_lua(function(bg)
+      vim.api.nvim_set_hl(0, 'StatusLine', { bg = bg })
+    end, banner_bg)
+    local lines = {}
+    for i = 1, 30 do
+      lines[i] = ('line %d'):format(i)
+    end
+    helpers.write_to_file(helpers.test_file, lines)
+    git('commit', '-am', 'Track the file to review')
+    lines[#lines] = 'changed last line'
+    helpers.write_to_file(helpers.test_file, lines)
+
+    open_patch('--diff=split')
+    local right = api.nvim_get_current_win()
+    local left = other_patch_win(right)
+    local pos = api.nvim_win_get_position(left)
+    local top = pos[1] + 1
+    local right_edge = api.nvim_win_get_position(right)[2] + api.nvim_win_get_width(right)
+    local blank = string.rep(' ', right_edge - pos[2] - 1)
+    local banner = 'Unstaged changes[^\n]*%+1 %-1'
+    local function expect_banner_at_top()
+      screen:expect(function()
+        local lines = screen:render(false, {})
+        eq(true, lines[top + 1]:find(banner) ~= nil, lines[top + 1])
+        local snapshot = screen:get_snapshot()
+        local styled = vim.split(snapshot.grid, '\n')
+        for _, row in ipairs({ top, top + 2 }) do
+          local line = styled[row]
+          local id = assert(tonumber(line:match('{(%d+):' .. blank .. '}|$')), line)
+          eq(banner_bg, snapshot.attr_ids[id].background)
+        end
+      end)
+    end
+    expect_banner_at_top()
+    helpers.feed('<C-E>')
+    screen:expect(function()
+      local line = screen:render(false, {})[top]
+      eq(true, line:find(banner) ~= nil, line)
+    end)
+    helpers.feed('zRGgg')
+    helpers.expectf(function()
+      local views = exec_lua(function(wins)
+        return vim.tbl_map(function(win)
+          local view = vim.api.nvim_win_call(win, vim.fn.winsaveview)
+          return { view.lnum, view.topline, view.topfill }
+        end, wins)
+      end, { left, right })
+      eq({ { 2, 1, 1 }, { 2, 1, 1 } }, views)
+    end)
+    expect_banner_at_top()
+  end)
+
+  it('keeps split patch rows, folds, and file context aligned', function()
+    local screen = require('nvim-test.screen').new(110, 24)
+    screen:attach()
+    finally(function()
+      screen:detach()
+    end)
+    local filler_bg = 0x432100
+    local staged_bg = 0x203850
+    local source_statuscolumn = exec_lua(function(bg, banner_bg)
+      vim.o.mouse = 'a'
+      vim.o.number = true
+      vim.o.relativenumber = true
+      vim.o.winborder = 'rounded'
+      vim.o.winblend = 10
+      vim.wo.conceallevel = 1
+      vim.wo.concealcursor = 'n'
+      vim.opt.fillchars:append({ diff = ' ' })
+      vim.api.nvim_set_hl(0, 'DiffDelete', { bg = bg })
+      vim.api.nvim_set_hl(0, 'StatusLine', { bg = banner_bg })
+      vim.wo.statuscolumn = [[%s%=%{%v:lua.require'gitsigns'.statuscolumn()%}%l ]]
+      vim.api.nvim_eval_statusline(vim.wo.statuscolumn, { use_statuscol_lnum = 1 })
+      return vim.wo.statuscolumn
+    end, filler_bg, staged_bg)
+
+    local a = helpers.scratch .. '/a%name.txt'
+    local b = helpers.scratch .. '/b.txt'
+    local lines = {}
+    for i = 1, 40 do
+      lines[i] = ('context %d'):format(i)
+    end
+    lines[1] = lines[1] .. ' ' .. string.rep('x', 120)
+    helpers.write_to_file(a, lines)
+    helpers.write_to_file(b, lines)
+    git('add', '.')
+    git('commit', '-m', 'Add two files')
+    local changed = vim.deepcopy(lines)
+    table.insert(changed, 2, 'inserted line')
+    helpers.write_to_file(b, changed)
+    git('add', 'b.txt')
+    helpers.write_to_file(a, changed)
+
+    open_patch('--diff=split')
+    local right = api.nvim_get_current_win()
+    local left = other_patch_win(right)
+    local old, new = api.nvim_win_get_buf(left), api.nvim_win_get_buf(right)
+    eq('Patch (old)', helpers.fn.fnamemodify(api.nvim_buf_get_name(old), ':p:~:t'))
+    eq('Patch (new)', helpers.fn.fnamemodify(api.nvim_buf_get_name(new), ':p:~:t'))
+    local a_title = '  a%name.txt'
+    local b_title = '  b.txt  ·  Staged'
+    local header = expect_patch_file(b_title)
+    local first = expect_patch_file(a_title)
+    local insertion = first + 1
+    local context = insertion + 1
+    eq({ '', lines[1], '', 'context 2' }, api.nvim_buf_get_lines(old, 0, 4, false))
+    eq({ '', lines[1], 'inserted line', 'context 2' }, api.nvim_buf_get_lines(new, 0, 4, false))
+    eq(api.nvim_buf_line_count(old), api.nvim_buf_line_count(new))
+    eq(nil, patch_gutter(right, 1):match('%d'))
+    eq(nil, patch_gutter(left, insertion):match('%d'))
+    eq('2', patch_gutter(right, insertion):match('(%d+)%s*$'))
+    eq('2', patch_gutter(left, context):match('(%d+)%s*$'))
+    eq('3', patch_gutter(right, context):match('(%d+)%s*$'))
+    eq(true, patch_gutter(right, insertion):find('+', 1, true) ~= nil)
+
+    local function expect_filler(lnum, char)
+      local row = helpers.fn.screenpos(left, lnum, 1).row
+      screen:expect(function()
+        local grid = screen:get_snapshot({ D = { background = filler_bg } }).grid
+        local line = vim.split(grid, '\n')[row]
+        local filler = line:match('{D:(.-)}')
+        eq(true, filler ~= nil and filler ~= '' and filler:gsub(char, '') == '', line)
+      end)
+    end
+
+    expect_filler(insertion, ' ')
+    for _, char in ipairs({ ',', '·' }) do
+      exec_lua(function(win, fill)
+        vim.wo[win].fillchars = 'diff:' .. fill
+      end, left, char)
+      expect_filler(insertion, char)
+    end
+    helpers.expectf(function()
+      for _, side in ipairs({ { left, '2' }, { right, '3' } }) do
+        local pos = helpers.fn.screenpos(side[1], context, 1)
+        eq(side[2], helpers.fn.screenstring(pos.row, pos.col - 2))
+      end
+    end)
+
+    local function expect_header_stat(row)
+      local last = api.nvim_win_get_position(right)[2] + api.nvim_win_get_width(right)
+      eq('+', helpers.fn.screenstring(row, last - 2))
+      eq('1', helpers.fn.screenstring(row, last - 1))
+      eq(' ', helpers.fn.screenstring(row, last))
+    end
+    local function expect_split_context(title)
+      expect_patch_context(left, title)
+      eq(nil, patch_context(right)) -- The left float spans both panes.
+      expect_header_stat(api.nvim_win_get_position(left)[1] + 1)
+    end
+
+    local function expect_aligned_fold(row, closed)
+      helpers.expectf(function()
+        eq(helpers.fn.getwininfo(right)[1].topline, helpers.fn.getwininfo(left)[1].topline)
+        eq(
+          { closed, closed },
+          exec_lua(function(wins, lnum)
+            return vim.tbl_map(function(win)
+              return vim.api.nvim_win_call(win, function()
+                return vim.fn.foldclosed(lnum)
+              end)
+            end, wins)
+          end, { left, right }, row)
+        )
+      end)
+    end
+
+    -- Native search opens the file fold and keeps the other pane aligned.
+    helpers.feed('za')
+    expect_aligned_fold(insertion, first)
+    helpers.feed(']f?^inserted line$<CR>')
+    eq('inserted line', api.nvim_get_current_line())
+    eq(insertion, helpers.fn.line('.'))
+    expect_aligned_fold(insertion, -1)
+
+    helpers.feed('15Gzo15Gzt')
+    expect_aligned_fold(15, -1)
+    helpers.expectf(function()
+      expect_split_context(a_title)
+    end)
+
+    -- Mouse wheel input in the unfocused pane must not leave a scroll offset.
+    local before = helpers.fn.getwininfo(left)[1].topline
+    local pos = api.nvim_win_get_position(left)
+    api.nvim_input_mouse('wheel', 'down', '', 0, pos[1] + 3, pos[2] + 8)
+    helpers.expectf(function()
+      local top = helpers.fn.getwininfo(left)[1].topline
+      eq(true, top > before)
+      eq(top, helpers.fn.getwininfo(right)[1].topline)
+      eq(right, api.nvim_get_current_win())
+      expect_split_context(a_title)
+    end)
+
+    helpers.feed(']fzz')
+    eq(lines[1], api.nvim_get_current_line())
+    eq(header, api.nvim_win_get_cursor(right)[1])
+    local left_col = api.nvim_win_get_position(left)[2]
+    local title_col = left_col + math.max(4, helpers.fn.getwininfo(left)[1].textoff + 2)
+    local right_edge = api.nvim_win_get_position(right)[2] + api.nvim_win_get_width(right)
+    local width = right_edge - left_col - 1
+    local rule = string.rep('─', width) .. '|'
+    local row = helpers.fn.screenpos(left, header, 1).row - 2
+    screen:expect(function()
+      local lines = screen:render(false, {})
+      eq(rule, lines[row - 1]:sub(-#rule))
+      eq(rule, lines[row + 1]:sub(-#rule))
+      local banner = '  Staged changes'
+      local text = banner .. string.rep(' ', width - #banner - 3) .. '+1 |'
+      eq(text, lines[row - 3]:sub(-#text))
+      local snapshot = screen:get_snapshot()
+      local styled = vim.split(snapshot.grid, '\n')
+      local attr = assert(tonumber(styled[row - 3]:match('{(%d+):' .. banner)), styled[row - 3])
+      eq(staged_bg, snapshot.attr_ids[attr].background)
+      local blank = string.rep(' ', width)
+      for _, padding in ipairs({ row - 4, row - 2 }) do
+        local line = styled[padding]
+        local id = assert(tonumber(line:match('{(%d+):' .. blank .. '}|$')), line)
+        eq(staged_bg, snapshot.attr_ids[id].background)
+      end
+    end)
+    eq('b', helpers.fn.screenstring(row, title_col))
+    eq('1', patch_gutter(right, header):match('(%d+)%s*$'))
+    helpers.feed('$')
+    eq(true, exec_lua('return vim.fn.winsaveview().leftcol > 0'))
+    helpers.expectf(function()
+      local heading
+      for _, line in ipairs(vim.split(screen:get_snapshot().grid, '\n')) do
+        if line:find('b.txt', 1, true) and line:find('Staged', 1, true) then
+          heading = line
+          break
+        end
+      end
+      eq(true, heading ~= nil and heading:find('+1', 1, true) ~= nil)
+    end)
+    helpers.feed('0jzt')
+    api.nvim_win_set_width(left, api.nvim_win_get_width(left) + 8)
+    helpers.expectf(function()
+      expect_split_context(b_title)
+      eq('b', helpers.fn.screenstring(api.nvim_win_get_position(left)[1] + 1, title_col))
+    end)
+    expect_filler(header + 1, '·')
+
+    helpers.feed('[fza')
+    helpers.expectf(function()
+      local ends = exec_lua(function(wins, lnum)
+        return vim.tbl_map(function(win)
+          return vim.api.nvim_win_call(win, function()
+            return vim.fn.foldclosedend(lnum)
+          end)
+        end, wins)
+      end, { left, right }, header)
+      eq({ api.nvim_buf_line_count(old), api.nvim_buf_line_count(new) }, ends)
+      local row = helpers.fn.screenpos(left, header, 1).row
+      local col = api.nvim_win_get_position(left)[2] + 1
+      eq('+', helpers.fn.screenstring(row, col))
+      eq('b', helpers.fn.screenstring(row, title_col))
+      expect_header_stat(row)
+    end)
+    helpers.feed('<CR>')
+    expect_diff(lines, changed)
+    eq('inserted line', api.nvim_get_current_line())
+    eq(source_statuscolumn, exec_lua('return vim.wo.statuscolumn'))
+    eq(1, exec_lua('return vim.wo.conceallevel'))
+    eq('n', exec_lua('return vim.wo.concealcursor'))
+    eq(true, exec_lua('return vim.wo.relativenumber'))
+    helpers.feed('q')
+    eq(new, api.nvim_get_current_buf())
+
+    -- The surviving review pane still updates its header after replacing the other buffer.
+    api.nvim_win_set_buf(left, api.nvim_create_buf(false, true))
+    eq(false, api.nvim_buf_is_valid(old))
+    screen:expect(function()
+      local grid = table.concat(screen:render(false, {}), '\n'):gsub('%^', '')
+      eq(true, grid:find('│[^\n]*│[^\n]*b%.txt[^\n]*%+1') ~= nil, grid)
+    end)
+    helpers.feed('zajzt')
+    helpers.expectf(function()
+      expect_patch_context(right, b_title)
+      eq(nil, patch_context(left))
+    end)
+    helpers.feed('q')
+    eq(false, api.nvim_buf_is_valid(new))
+  end)
+
+  it('shows one selectable row per closed patch file', function()
+    local screen = require('nvim-test.screen').new(110, 24)
+    screen:attach()
+    finally(function()
+      screen:detach()
+    end)
+    helpers.write_to_file(helpers.test_file, { 'unstaged preview' })
+    helpers.write_to_file(helpers.scratch .. '/staged.txt', { 'staged preview' })
+    helpers.write_to_file(helpers.scratch .. '/z.txt', { 'last preview' })
+    git('add', 'staged.txt', 'z.txt')
+
+    open_patch('--diff=split')
+    local first = expect_patch_file('  dummy.txt')
+    local staged = expect_patch_file('  staged.txt  ·  Staged')
+    local last = expect_patch_file('  z.txt  ·  Staged')
+    screen:expect({ any = 'unstaged preview' })
+    helpers.feed('zM')
+    helpers.expectf(function()
+      eq(first, helpers.fn.foldclosed(first))
+      eq(staged, helpers.fn.foldclosed(staged))
+      eq(last, helpers.fn.foldclosed(last))
+    end)
+    screen:expect(function()
+      local grid = table.concat(screen:render(false, {}), '\n'):gsub('%^', '')
+      eq(true, grid:find('Unstaged changes[^\n]*%+1 %-1') ~= nil, grid)
+      eq(true, grid:find('│%+ +dummy%.txt[^\n]*%+1 %-1') ~= nil, grid)
+      eq(true, grid:find('Staged changes[^\n]*%+2') ~= nil, grid)
+      local staged_files = '│%+ +staged%.txt[^\n]*Staged[^\n]*%+1[^\n]*\n'
+        .. '[^\n]*│%+ +z%.txt[^\n]*Staged[^\n]*%+1'
+      eq(true, grid:find(staged_files) ~= nil, grid)
+      eq(nil, grid:find('preview', 1, true), grid)
+      eq(nil, grid:find('original', 1, true), grid)
+    end)
+    helpers.feed('gg')
+    eq(first, helpers.fn.line('.'))
+    helpers.feed('j')
+    eq(staged, helpers.fn.line('.'))
+    helpers.feed('k')
+    eq(first, helpers.fn.line('.'))
+    helpers.feed(']f')
+    eq(staged, helpers.fn.line('.'))
+    helpers.feed('j')
+    eq(last, helpers.fn.line('.'))
+    helpers.feed('zo')
+    screen:expect({ any = 'last preview' })
+    helpers.feed('zR9[f')
+    eq(first, helpers.fn.line('.'))
+    screen:expect({ any = 'unstaged preview' })
+    helpers.feed('9]f')
+    eq(last, helpers.fn.line('.'))
+    helpers.feed(']f')
+    eq(last, helpers.fn.line('.'))
+  end)
+
+  it('jumps from the patch sidebar and navigates hunks across files', function()
+    local later = helpers.scratch .. '/src/later.txt'
+    helpers.write_to_file(later, { 'one', 'remove me', 'after' })
+    git('add', 'src/later.txt')
+    git('commit', '-m', 'Track the nested file')
+    helpers.write_to_file(later, { 'one', 'after' })
+    helpers.write_to_file(helpers.test_file, { 'index change' })
+    git('add', 'dummy.txt')
+    helpers.write_to_file(helpers.test_file, { 'working tree change' })
+
+    open_patch('--diff=split')
+    expect_patch_file('  dummy.txt  ·  Staged')
+    local patch = api.nvim_get_current_buf()
+    local left = other_patch_win(api.nvim_get_current_win())
+
+    eq('one', api.nvim_get_current_line())
+    helpers.feed(']f')
+    eq('working tree change', api.nvim_get_current_line())
+    select_line('^ src/$', '<CR>', 'Unstaged')
+    eq('gitsigns-diff', exec_lua('return vim.bo.filetype'))
+    eq(3, helpers.fn.foldclosed(3))
+    eq({ '-1', '+1 -1', '+1 -1' }, diffstat())
+    helpers.feed('<CR>')
+    select_file('later.txt', '<S-CR>')
+    eq('gitsigns-diff', exec_lua('return vim.bo.filetype'))
+    local patch_win = helpers.fn.bufwinid(patch)
+    local first = expect_patch_file('  src/later.txt', patch)
+    eq(first, api.nvim_win_get_cursor(patch_win)[1])
+    eq(first, api.nvim_win_get_cursor(left)[1])
+    select_file('later.txt')
+    eq(patch, api.nvim_get_current_buf())
+    helpers.feed('za')
+
+    select_file('dummy.txt', nil, 'Unstaged')
+    eq('working tree change', api.nvim_get_current_line())
+    helpers.feed('[c')
+    local deletion = helpers.fn.line('.')
+    eq('', api.nvim_get_current_line())
+    eq(
+      'remove me',
+      api.nvim_buf_get_lines(api.nvim_win_get_buf(left), deletion - 1, deletion, true)[1]
+    )
+    eq(deletion, api.nvim_win_get_cursor(left)[1])
+    eq(-1, helpers.fn.foldclosed(deletion))
+
+    api.nvim_command('Gitsigns nav_hunk next target=staged')
+    eq('index change', api.nvim_get_current_line())
+    api.nvim_command('Gitsigns nav_hunk prev target=unstaged')
+    eq('working tree change', api.nvim_get_current_line())
+  end)
+
+  it('jumps from the sidebar when a selected patch section finishes loading', function()
+    helpers.write_to_file(helpers.test_file, { 'staged change' })
+    git('add', 'dummy.txt')
+    helpers.write_to_file(helpers.test_file, { 'unstaged change' })
+    pause_blob_read('HEAD:dummy.txt')
+
+    open_patch()
+    local patch = api.nvim_get_current_buf()
+    select_file('dummy.txt', nil, 'Staged')
+    eq('gitsigns-diff', exec_lua('return vim.bo.filetype'))
+    helpers.expectf(function()
+      eq(true, exec_lua('return _G.resume_read ~= nil'))
+    end)
+    exec_lua('_G.resume_read()')
+    helpers.expectf(function()
+      eq(patch, api.nvim_get_current_buf())
+      eq('original', api.nvim_get_current_line())
+    end)
+  end)
+
+  it('shows one section header above a patch with only staged files', function()
+    local screen = require('nvim-test.screen').new(100, 20)
+    screen:attach()
+    finally(function()
+      screen:detach()
+    end)
+    helpers.write_to_file(helpers.test_file, { 'updated' })
+    helpers.write_to_file(helpers.scratch .. '/z.txt', { 'new' })
+    git('add', 'dummy.txt', 'z.txt')
+
+    open_patch()
+    screen:expect(function()
+      local grid = table.concat(screen:render(false, {}), '\n')
+      local _, count = grid:gsub('Staged changes', '')
+      eq(1, count)
+      eq(true, grid:find('Staged changes[^\n]*%+2 %-1.-dummy%.txt.-z%.txt') ~= nil, grid)
+    end)
+  end)
+
+  it('opens distinct backing diffs for the unstaged and staged sections of one file', function()
+    local path = 'src/review file.txt'
+    local staged = { 'staged', 'staged context' }
+    local worktree = { 'working tree', 'staged context' }
+    helpers.write_to_file(helpers.scratch .. '/' .. path, { 'committed' })
+    git('add', path)
+    git('commit', '-m', 'Track the file to review')
+    helpers.write_to_file(helpers.scratch .. '/' .. path, staged)
+    git('add', path)
+    helpers.write_to_file(helpers.scratch .. '/' .. path, worktree)
+    helpers.write_to_file(helpers.test_file, { 'outside the pathspec' })
+
+    local screen = require('nvim-test.screen').new(100, 24)
+    screen:attach()
+    finally(function()
+      screen:detach()
+    end)
+    api.nvim_set_current_dir(helpers.scratch .. '/src')
+    open_patch('-- review\\ file.txt')
+    expect_patch_file('  ' .. path .. '  ·  Staged')
+    local sidebar = helpers.fn.bufnr('gitsigns-diff://*')
+    eq({
+      'Unstaged',
+      ' src/',
+      '   M review file.txt',
+      '',
+      'Staged',
+      ' src/',
+      '   M review file.txt',
+    }, panel_rows(sidebar))
+
+    eq({
+      '',
+      'staged',
+      'working tree',
+      'staged context',
+      '',
+      'committed',
+      'staged',
+      'staged context',
+    }, api.nvim_buf_get_lines(0, 0, -1, false))
+    screen:expect({ any = 'Unstaged changes[^\n]*%+1 %-1' })
+    screen:expect({ any = 'Staged changes[^\n]*%+2 %-1' })
+    screen:expect({ any = 'review file%.txt[^\n]*%+1 %-1' })
+    screen:expect({ any = 'review file%.txt[^\n]*Staged[^\n]*%+2 %-1' })
+    select_file('review file.txt', nil, 'Unstaged')
+    eq('staged', api.nvim_get_current_line())
+    helpers.feed('j<CR>')
+    expect_diff(staged, worktree)
+    helpers.feed('q')
+    select_file('review file.txt', nil, 'Staged')
+    eq('committed', api.nvim_get_current_line())
+    local selection = api.nvim_get_namespaces().gitsigns_diff_selection
+    eq(7, api.nvim_buf_get_extmark_by_id(sidebar, selection, 1, {})[1])
+    helpers.feed('j<CR>')
+    expect_diff({ 'committed' }, staged)
+    local name = api.nvim_buf_get_name(0)
+    eq(true, vim.startswith(name, 'gitsigns://'))
+    eq(true, vim.endswith(name, '//:0:' .. path))
+    eq('acwrite', exec_lua('return vim.bo.buftype'))
+    helpers.wait_for_attach(api.nvim_get_current_buf())
+    api.nvim_buf_set_lines(0, 0, 1, false, { 'updated index' })
+    api.nvim_command('write')
+    helpers.expectf(function()
+      eq({ 'updated index', 'staged context' }, git_output('show', ':0:' .. path))
+      eq(false, exec_lua('return vim.bo.modified'))
+    end)
+    helpers.feed('q')
+    eq('staged', api.nvim_get_current_line())
+  end)
+
+  it('shows current line blame for the source of each patch row', function()
+    helpers.write_to_file(helpers.test_file, { 'first committed', 'second committed' })
+    git('commit', '-am', 'Commit both lines')
+    local head = git_output('rev-parse', 'HEAD')[1]
+    helpers.write_to_file(helpers.test_file, { 'first committed', 'index change' })
+    git('add', 'dummy.txt')
+    helpers.write_to_file(helpers.test_file, { 'worktree change', 'second committed' })
+    exec_lua(function()
+      local config = require('gitsigns.config').config
+      config.current_line_blame_opts = { delay = 1 }
+      config.current_line_blame_formatter = '<summary>'
+      config.current_line_blame_formatter_nc = 'Uncommitted'
+      require('gitsigns').toggle_current_line_blame(true)
+    end)
+
+    open_patch('--diff=split')
+    expect_patch_file('  dummy.txt  ·  Staged')
+    local namespace = api.nvim_get_namespaces().gitsigns_blame
+
+    --- @param sha string
+    --- @param source_line integer
+    --- @param text string
+    local function expect_blame(sha, source_line, text)
+      helpers.expectf(function()
+        local info = api.nvim_buf_get_var(0, 'gitsigns_blame_line_dict')
+        eq({ sha, source_line }, { info.sha, info.final_lnum })
+        local mark = api.nvim_buf_get_extmark_by_id(0, namespace, 1, { details = true })
+        eq(helpers.fn.line('.') - 1, mark[1])
+        eq(text, mark[3].virt_text[1][1])
+      end)
+    end
+
+    local uncommitted = string.rep('0', #head)
+    helpers.feed('/^worktree change$<CR>')
+    expect_blame(uncommitted, 1, 'Uncommitted')
+    api.nvim_command('wincmd h')
+    expect_blame(head, 1, 'Commit both lines')
+    api.nvim_command('wincmd l')
+    helpers.feed(']f/^index change$<CR>')
+    expect_blame(uncommitted, 2, 'Uncommitted')
+    helpers.feed('[f')
+    eq('first committed', api.nvim_get_current_line())
+    expect_blame(head, 1, 'Commit both lines')
+  end)
+
+  it('blames our side of an unresolved conflict in the split patch', function()
+    git('checkout', '-b', 'other')
+    helpers.write_to_file(helpers.test_file, { 'theirs' })
+    git('commit', '-am', 'Other change')
+
+    git('checkout', '-b', 'review', 'HEAD~1')
+    helpers.write_to_file(helpers.test_file, { 'ours' })
+    git('commit', '-am', 'Our change')
+    git('merge', 'other')
+    local head = git_output('rev-parse', 'HEAD')[1]
+
+    exec_lua(function()
+      require('gitsigns.config').config.current_line_blame_opts = { delay = 1 }
+      require('gitsigns').toggle_current_line_blame(true)
+    end)
+    open_patch('--diff=split')
+    api.nvim_command('wincmd h')
+    helpers.feed('/^ours$<CR>')
+
+    helpers.expectf(function()
+      local info = api.nvim_buf_get_var(0, 'gitsigns_blame_line_dict')
+      eq({ head, 'Our change', 1 }, { info.sha, info.summary, info.final_lnum })
+    end)
+  end)
+
+  it('blames new staged and untracked patch files as uncommitted', function()
+    helpers.write_to_file(helpers.scratch .. '/new.txt', { 'new staged line' })
+    git('add', 'new.txt')
+    helpers.write_to_file(helpers.scratch .. '/untracked.txt', { 'new untracked line' })
+    exec_lua(function()
+      require('gitsigns.config').config.current_line_blame_opts = { delay = 1 }
+      require('gitsigns').toggle_current_line_blame(true)
+    end)
+    open_patch()
+    expect_patch_file('  new.txt  ·  Staged')
+    for _, text in ipairs({ 'new staged line', 'new untracked line' }) do
+      helpers.feed('/^' .. text .. '$<CR>')
+      helpers.expectf(function()
+        local info = api.nvim_buf_get_var(0, 'gitsigns_blame_line_dict')
+        eq('Not Committed Yet', info.author)
+        eq(1, info.final_lnum)
+      end)
+    end
+    eq(
+      false,
+      api.nvim_exec2('messages', { output = true }).output:find('Error running git%-blame') ~= nil
+    )
+  end)
+
+  for _, close in ipairs({ 'old', 'new' }) do
+    it('keeps loading after the ' .. close .. ' split pane closes', function()
+      for _, file in ipairs({ 'a.txt', 'b.txt' }) do
+        helpers.write_to_file(helpers.scratch .. '/' .. file, { 'before ' .. file })
+      end
+      git('add', '.')
+      git('commit', '-m', 'Track both files')
+      for _, file in ipairs({ 'a.txt', 'b.txt' }) do
+        helpers.write_to_file(helpers.scratch .. '/' .. file, { 'after ' .. file })
+      end
+      pause_blob_read('HEAD:b.txt')
+      open_patch('--diff=split')
+      helpers.expectf(function()
+        eq(true, exec_lua('return _G.resume_read ~= nil'))
+      end)
+      local new = api.nvim_get_current_win()
+      local old = other_patch_win(new)
+      local surviving = close == 'old' and new or old
+      local buf = api.nvim_win_get_buf(surviving)
+      api.nvim_win_close(close == 'old' and old or new, false)
+      exec_lua('_G.resume_read()')
+      expect_patch_file('  b.txt', buf)
+      eq(
+        true,
+        vim.tbl_contains(
+          api.nvim_buf_get_lines(buf, 0, -1, false),
+          (close == 'old' and 'after ' or 'before ') .. 'b.txt'
+        )
+      )
+      api.nvim_set_current_win(surviving)
+      helpers.feed(']f')
+      eq((close == 'old' and 'after ' or 'before ') .. 'b.txt', api.nvim_get_current_line())
+    end)
+  end
+
+  it('appends to the patch while reading the first file diff', function()
+    local a = helpers.scratch .. '/a.txt'
+    local b = helpers.scratch .. '/b.txt'
+    local lines = {} --- @type string[]
+    for i = 1, 100 do
+      lines[i] = ('line %d'):format(i)
+    end
+    helpers.write_to_file(a, { 'before', 'end of first file' })
+    helpers.write_to_file(b, lines)
+    git('add', '.')
+    git('commit', '-m', 'Track both files')
+    helpers.write_to_file(a, { 'after', 'end of first file' })
+    lines[100] = 'new last line'
+    helpers.write_to_file(b, lines)
+
+    pause_blob_read('HEAD:b.txt')
+    open_patch('--diff=split')
+    local review = api.nvim_get_current_win()
+    local patch = api.nvim_get_current_buf()
+    helpers.expectf(function()
+      eq(true, exec_lua('return _G.resume_read ~= nil'))
+    end)
+    eq({ '', 'after', 'end of first file' }, api.nvim_buf_get_lines(patch, 0, -1, false))
+    helpers.feed('za<CR>')
+    expect_diff({ 'before', 'end of first file' }, { 'after', 'end of first file' })
+    local backing = api.nvim_get_current_win()
+
+    exec_lua('_G.resume_read()')
+    expect_patch_file('  b.txt', patch)
+    eq(backing, api.nvim_get_current_win())
+    helpers.feed('q')
+    eq(review, api.nvim_get_current_win())
+    eq(2, helpers.fn.foldclosed(helpers.fn.line('.')))
+    eq(3, helpers.fn.foldclosedend(2))
+    helpers.feed(']fG')
+    eq('new last line', api.nvim_get_current_line())
+    eq('100', patch_gutter(review, helpers.fn.line('.')):match('(%d+)%s*$'))
+  end)
+
+  it('opens binary patch files without reading their contents for the review', function()
+    helpers.write_to_file(helpers.scratch .. '/.gitattributes', { '*.bin -diff' })
+    helpers.write_to_file(helpers.scratch .. '/a.bin', { 'before' })
+    helpers.write_to_file(helpers.scratch .. '/b.bin', { 'removed' })
+    git('add', '.')
+    git('commit', '-m', 'Track binary files')
+    helpers.write_to_file(helpers.scratch .. '/a.bin', { 'after' })
+    eq(0, helpers.fn.delete(helpers.scratch .. '/b.bin'))
+
+    -- Git marks these files binary. Their review rows do not need file contents.
+    exec_lua(function()
+      local Repo = require('gitsigns.git.repo')
+      local read = Repo.get_file_text
+      _G.restore_binary_reader = function()
+        Repo.get_file_text = read
+      end
+      Repo.get_file_text = function(self, oid, path, ...)
+        assert(not path:match('%.bin$'), 'Binary patch contents were read')
+        return read(self, oid, path, ...)
+      end
+    end)
+    finally(function()
+      exec_lua('_G.restore_binary_reader()')
+    end)
+
+    open_patch()
+    expect_patch_file('  b.bin')
+    eq('Binary files differ', api.nvim_get_current_line())
+    exec_lua('_G.restore_binary_reader()')
+
+    helpers.feed('<CR>')
+    expect_diff({ 'before' }, { 'after' })
+    eq('after', api.nvim_get_current_line())
+    helpers.feed('q]f')
+    eq('Binary files differ', api.nvim_get_current_line())
+    helpers.feed('<CR>')
+    expect_diff({ 'removed' }, { '' })
+    eq('removed', api.nvim_get_current_line())
+    helpers.feed('qq')
+  end)
+
+  it('keeps loading the patch when a listed file disappears', function()
+    local missing = helpers.scratch .. '/m.txt'
+    local later = helpers.scratch .. '/z.txt'
+    helpers.write_to_file(missing, { 'old middle' })
+    helpers.write_to_file(later, { 'old last' })
+    git('add', '.')
+    git('commit', '-m', 'Track three files')
+    helpers.write_to_file(helpers.test_file, { 'first change' })
+    helpers.write_to_file(missing, { 'middle change' })
+    helpers.write_to_file(later, { 'last change' })
+
+    pause_blob_read('HEAD:m.txt')
+    open_patch()
+    local patch = api.nvim_get_current_buf()
+    helpers.expectf(function()
+      eq(true, exec_lua('return _G.resume_read ~= nil'))
+    end)
+    helpers.feed('G')
+    eq('first change', api.nvim_get_current_line())
+
+    eq(0, helpers.fn.delete(missing))
+    exec_lua('_G.resume_read()')
+    expect_patch_file('  z.txt', patch)
+    eq(patch, api.nvim_get_current_buf())
+    eq('first change', api.nvim_get_current_line())
+
+    helpers.feed(']f')
+    eq(true, vim.startswith(api.nvim_get_current_line(), 'Could not load patch:'))
+    helpers.feed(']fG')
+    eq('last change', api.nvim_get_current_line())
+  end)
+
+  it('cleans up a patch closed while reading another file', function()
+    local later = helpers.scratch .. '/z.txt'
+    helpers.write_to_file(later, { 'later' })
+    git('add', 'z.txt')
+    git('commit', '-m', 'Track the second file')
+    helpers.write_to_file(helpers.test_file, { 'first change' })
+    helpers.write_to_file(later, { 'second change' })
+    pause_blob_read('HEAD:z.txt')
+
+    local source = api.nvim_get_current_win()
+    exec_lua(function()
+      require('gitsigns').diff(nil, nil, { patch = true }, function(err)
+        assert(not err, err)
+        _G.patch_done = true
+      end)
+    end)
+    helpers.expectf(function()
+      eq(true, exec_lua('return _G.resume_read ~= nil'))
+      eq('gitsigns-patch', exec_lua('return vim.bo.filetype'))
+    end)
+
+    helpers.feed('q')
+    exec_lua('_G.resume_read()')
+    helpers.expectf(function()
+      eq(true, exec_lua('return _G.patch_done == true'))
+      eq(source, api.nvim_get_current_win())
+      eq(1, #api.nvim_list_tabpages())
+      for _, buf in ipairs(api.nvim_list_bufs()) do
+        eq(false, vim.startswith(api.nvim_buf_get_name(buf), 'gitsigns-patch://'))
+      end
+    end)
+  end)
+
+  it('uses the requested revision comparison in the patch view', function()
+    helpers.write_to_file(helpers.test_file, { 'committed' })
+    git('commit', '-am', 'Change the file')
+    helpers.write_to_file(helpers.test_file, { 'staged' })
+    git('add', 'dummy.txt')
+    helpers.write_to_file(helpers.test_file, { 'working tree' })
+
+    open_patch('HEAD --diff=unified')
+    eq({ 'committed', 'working tree' }, api.nvim_buf_get_lines(0, 0, -1, false))
+    eq({ 'Diff: HEAD' }, api.nvim_buf_get_lines(helpers.fn.bufnr('gitsigns-diff://*'), 0, 1, false))
+    helpers.feed('q')
+    for _, revision in ipairs({ 'HEAD~..HEAD', 'HEAD~...HEAD' }) do
+      open_patch(revision)
+      eq({ 'original', 'committed' }, api.nvim_buf_get_lines(0, 0, -1, false))
+      eq(
+        { 'Diff: ' .. revision },
+        api.nvim_buf_get_lines(helpers.fn.bufnr('gitsigns-diff://*'), 0, 1, false)
+      )
+      helpers.feed('q')
+    end
+    open_patch('--commit HEAD~')
+    eq({ 'original' }, api.nvim_buf_get_lines(0, 0, -1, false))
+    helpers.feed('<CR>')
+    expect_diff({ '' }, { 'original' })
+    eq(
+      true,
+      vim.endswith(
+        api.nvim_buf_get_name(0),
+        '//' .. git_output('rev-parse', 'HEAD~')[1] .. ':dummy.txt'
+      )
+    )
   end)
 
   it('toggles a unified view while preserving edits, file navigation, and mappings', function()
@@ -849,6 +2174,7 @@ describe('diff panel', function()
       '--commit',
       '--diff=none',
       '--flag',
+      '--patch',
       '--unified',
       '001',
       'a=b',
@@ -861,13 +2187,14 @@ describe('diff panel', function()
     end
     helpers.write_to_file(helpers.scratch .. '/not-selected', { 'outside' })
     open_diff_command(
-      '-- --commit --diff=none --flag --unified 001 a=b nil with\\ space.txt {one,two}.txt'
+      '-- --commit --diff=none --flag --patch --unified 001 a=b nil with\\ space.txt {one,two}.txt'
     )
     eq({
       'Unstaged',
       ' ? --commit',
       ' ? --diff=none',
       ' ? --flag',
+      ' ? --patch',
       ' ? --unified',
       ' ? 001',
       ' ? a=b',
@@ -2170,6 +3497,24 @@ describe('diff panel', function()
     open_diff()
     eq({ 'Unstaged', ' U dummy.txt' }, panel_rows(0))
     expect_diff({ 'ours' }, helpers.fn.readfile(helpers.test_file))
+    helpers.feed('q')
+
+    open_patch()
+    local sidebar = helpers.fn.bufnr('gitsigns-diff://*')
+    eq({ 'Unstaged', ' U dummy.txt' }, panel_rows(sidebar))
+    helpers.feed('<CR>')
+    expect_diff({ 'ours' }, helpers.fn.readfile(helpers.test_file))
+    helpers.feed('q')
+    helpers.feed('q')
+
+    -- An explicit base must also be used when opening the full file.
+    open_diff('HEAD~1')
+    expect_diff({ 'original' }, helpers.fn.readfile(helpers.test_file))
+    helpers.feed('q')
+
+    open_patch('HEAD~1')
+    helpers.feed('<CR>')
+    expect_diff({ 'original' }, helpers.fn.readfile(helpers.test_file))
   end)
 
   it('shows and stages changes that cancel out between the index and worktree', function()
@@ -2474,12 +3819,35 @@ describe('diff panel', function()
     end)
     local buf = api.nvim_get_current_buf()
 
-    -- Reopening the gitlink reads its current HEAD into the retained buffer.
+    -- Reopening the gitlink uses a new immutable snapshot of its current HEAD.
     git('-C', 'nested', 'commit', '--allow-empty', '-qm', 'Next nested commit')
     oid = assert(git_output('-C', 'nested', 'rev-parse', 'HEAD')[1])
     select_file('nested')
     expect_diff({ '' }, { 'Subproject commit ' .. oid })
-    eq(buf, api.nvim_get_current_buf())
+    assert(buf ~= api.nvim_get_current_buf())
+    helpers.expectf(function()
+      eq(false, api.nvim_buf_is_valid(buf))
+    end)
+  end)
+
+  it('shows dirty submodules in the patch and full file diff', function()
+    helpers.mkdir(helpers.scratch .. '/nested')
+    git('-C', 'nested', 'init', '-q')
+    git('-C', 'nested', 'config', 'user.name', 'Test')
+    git('-C', 'nested', 'config', 'user.email', 'test@example.com')
+    helpers.write_to_file(helpers.scratch .. '/nested/file.txt', { 'nested' })
+    git('-C', 'nested', 'add', '.')
+    git('-C', 'nested', 'commit', '-qm', 'Nested commit')
+    git('add', 'nested')
+    git('commit', '-m', 'Track the gitlink')
+    helpers.write_to_file(helpers.scratch .. '/nested/file.txt', { 'edited' })
+
+    local oid = assert(git_output('-C', 'nested', 'rev-parse', 'HEAD')[1])
+    local clean, dirty = 'Subproject commit ' .. oid, 'Subproject commit ' .. oid .. '-dirty'
+    open_patch()
+    eq({ '', clean, dirty }, api.nvim_buf_get_lines(0, 0, -1, false))
+    helpers.feed('<CR>')
+    expect_diff({ clean }, { dirty })
   end)
 
   it('compares the targets of working-tree symlinks', function()
@@ -2501,12 +3869,18 @@ describe('diff panel', function()
     eq({ '+1 -1', '+1' }, diffstat())
     eq({ { 'dummy.txt' }, { 'missing.txt' } }, diff_state())
 
+    select_file('link')
+    local previous_link = api.nvim_get_current_buf()
+
     -- Another file's index change should refresh the visible link target.
     assert(uv.fs_unlink(path))
     assert(uv.fs_symlink('latest.txt', path))
     helpers.write_to_file(helpers.test_file, { 'changed' })
     git('add', 'dummy.txt')
     expect_diff({ 'dummy.txt' }, { 'latest.txt' })
+    helpers.expectf(function()
+      eq(false, api.nvim_buf_is_valid(previous_link))
+    end)
 
     select_file('new-link')
     expect_diff({ '' }, { 'dummy.txt' })
@@ -2528,6 +3902,29 @@ describe('diff panel', function()
     helpers.write_to_file(path, { 'regular file' })
     git('reset', '-q', '--', 'dummy.txt')
     expect_diff({ 'dummy.txt' }, { 'regular file' })
+  end)
+
+  it('opens full diffs for a symlink checked out as a regular file', function()
+    if helpers.fn.has('win32') == 1 then
+      helpers.pending('requires symlink support')
+    end
+    local path = helpers.scratch .. '/link'
+    assert(vim.uv.fs_symlink('old-target', path))
+    git('add', 'link')
+    git('commit', '-m', 'Track a symlink')
+    git('config', 'core.symlinks', 'false')
+    assert(vim.uv.fs_unlink(path))
+    helpers.write_to_file(path, { 'new-target' })
+
+    open_patch()
+    eq({ '', 'old-target', 'new-target' }, api.nvim_buf_get_lines(0, 0, -1, false))
+    helpers.feed('<CR>')
+    expect_diff({ 'old-target' }, { 'new-target' })
+    helpers.feed('q')
+    helpers.feed('q')
+
+    open_diff()
+    expect_diff({ 'old-target' }, { 'new-target' })
   end)
 
   it('compares a commit with its first parent in unified mode', function()
@@ -3300,11 +4697,12 @@ describe('diff panel', function()
     eq({ { 'original' }, { 'topic' } }, diff_state())
   end)
 
-  it('rejects unsupported diff modes without opening the panel', function()
+  it('rejects unsupported diff layouts without opening a review', function()
     for _, case in ipairs({
-      { 'invalid', 'Invalid diff mode: invalid (expected none, split, or unified)' },
+      { '--diff=invalid', 'Invalid diff mode: invalid (expected none, split, or unified)' },
+      { '--patch --diff=none', 'Invalid patch layout: none (expected split or unified)' },
     }) do
-      api.nvim_command('Gitsigns diff --diff=' .. case[1])
+      api.nvim_command('Gitsigns diff ' .. case[1])
       helpers.expectf(function()
         local messages = api.nvim_exec2('messages', { output = true }).output
         eq(true, messages:find(case[2], 1, true) ~= nil)

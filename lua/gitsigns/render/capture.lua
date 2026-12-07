@@ -1,6 +1,7 @@
 local api = vim.api
 
 local Inspect = require('gitsigns.inspect')
+local Overlay = require('gitsigns.render.overlay')
 
 local M = {}
 
@@ -122,6 +123,47 @@ function M.capture_lines(bufnr, start_row, count, opts)
     local row = start_row + i - 1
     lines[i] = M.capture_line(bufnr, row, opts.start_col, opts.end_col)
   end
+  return lines
+end
+
+--- Capture Tree-sitter directly, including injections, without a redraw.
+--- This backend also works on 0.11, where source inspection has no layers.
+--- @param bufnr integer
+--- @param start_row integer
+--- @param count integer
+--- @return Gitsigns.CapturedLine[]
+function M.capture_syntax(bufnr, start_row, count)
+  local lines = {} --- @type Gitsigns.CapturedLine[]
+  for _, text in ipairs(api.nvim_buf_get_lines(bufnr, start_row, start_row + count, false)) do
+    lines[#lines + 1] = { text = text, layers = {} }
+  end
+  local ts = vim.treesitter
+  local parser = ts.get_parser(bufnr, nil, { error = false })
+  if count == 0 or not parser then
+    return lines
+  end
+  parser:parse(true)
+  parser:for_each_tree(function(tree, lang_tree)
+    local lang = lang_tree:lang()
+    local query = ts.query.get(lang, 'highlights')
+    if not query then
+      return
+    end
+    for id, node, metadata in query:iter_captures(tree:root(), bufnr, start_row, start_row + count) do
+      local meta = metadata[id]
+      local sr, sc, _, er, ec = unpack(ts.get_range(node, bufnr, meta))
+      local hl = '@' .. query.captures[id] .. '.' .. lang
+      local priority = tonumber(meta and meta.priority or metadata.priority)
+        or vim.hl.priorities.treesitter
+      --- @cast priority integer
+      for row = math.max(sr, start_row), math.min(er, start_row + #lines - 1) do
+        local line = assert(lines[row - start_row + 1])
+        local first = row == sr and sc or 0
+        local last = row == er and math.min(ec, #line.text) or #line.text
+        Overlay.add_layer(line, first, last, hl, priority)
+      end
+    end
+  end)
   return lines
 end
 

@@ -443,46 +443,8 @@ end
 --- @param line_count? integer
 --- @return integer?
 function M.find_nearest_hunk(lnum, hunks, direction, wrap, line_count)
-  if #hunks == 0 then
-    return
-  elseif direction == 'first' then
-    return 1
-  elseif direction == 'last' then
-    return #hunks
-  elseif direction == 'next' then
-    if line_count and lnum == line_count then
-      local last_hunk = hunks[#hunks]
-      -- Treat EOF as "on" a trailing delete hunk so next_hunk can advance.
-      if last_hunk.added.start == line_count + 1 then
-        lnum = lnum + 1
-      end
-    end
-    if assert(hunks[1]).added.start > lnum then
-      return 1
-    end
-    for i = #hunks, 1, -1 do
-      if hunks[i].added.start <= lnum then
-        if i + 1 <= #hunks and assert(hunks[i + 1]).added.start > lnum then
-          return i + 1
-        elseif wrap then
-          return 1
-        end
-      end
-    end
-  elseif direction == 'prev' then
-    if max(hunks[#hunks].vend) < lnum then
-      return #hunks
-    end
-    for i = 1, #hunks do
-      if lnum <= max(hunks[i].vend, 1) then
-        if i > 1 and max(assert(hunks[i - 1]).vend, 1) < lnum then
-          return i - 1
-        elseif wrap then
-          return #hunks
-        end
-      end
-    end
-  end
+  local Navigation = require('gitsigns.navigation')
+  return Navigation.find_nearest(lnum, hunks, direction, wrap, line_count, Navigation.hunk_range)
 end
 
 --- @param a Gitsigns.Hunk.Hunk[]?

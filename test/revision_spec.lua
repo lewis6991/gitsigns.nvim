@@ -398,6 +398,41 @@ describe('revision buffers', function()
     )
   end)
 
+  it('shares identical snapshots until the last owner releases them', function()
+    local result = exec_lua(function()
+      local buffers = require('gitsigns.diff_buffers')
+      local repo = { gitdir = 'snapshot-test' }
+      local first = buffers.snapshot(repo, 'file.txt', { 'first' })
+      local same = buffers.snapshot(repo, 'file.txt', { 'first' })
+      local second = buffers.snapshot(repo, 'file.txt', { 'second' })
+      local state = {
+        shared = first.buf == same.buf,
+        distinct = first.buf ~= second.buf,
+        contents = {
+          vim.api.nvim_buf_get_lines(first.buf, 0, -1, false),
+          vim.api.nvim_buf_get_lines(second.buf, 0, -1, false),
+        },
+        readonly = not vim.bo[first.buf].modifiable,
+      }
+      first:release()
+      first:release()
+      state.survives_first_release = vim.api.nvim_buf_is_valid(same.buf)
+      same:release()
+      second:release()
+      state.all_released = not vim.api.nvim_buf_is_valid(same.buf)
+        and not vim.api.nvim_buf_is_valid(second.buf)
+      return state
+    end)
+    eq({
+      shared = true,
+      distinct = true,
+      contents = { { 'first' }, { 'second' } },
+      readonly = true,
+      survives_first_release = true,
+      all_released = true,
+    }, result)
+  end)
+
   it('reads a deleted historical file without an attached source buffer', function()
     exec_lua("vim.o.fileencodings = 'ucs-bom,utf-8,latin1'")
     helpers.git('config', 'core.autocrlf', 'false')

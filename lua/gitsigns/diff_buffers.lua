@@ -361,16 +361,71 @@ function M.revision(repo, base, path, source_buf)
   end
 end
 
---- Open an immutable Git blob for a preview.
+--- Immutable synthetic contents have content-based identity, not a fake Git ref.
+--- @param repo Gitsigns.Repo
+--- @param path string
+--- @param lines string[] Decoded display lines.
+--- @return Gitsigns.BufferHandle
+function M.snapshot(repo, path, lines)
+  local key = vim.fn.sha256(vim.inspect(lines))
+  local name = ('gitsigns-snapshot://%s//%s:%s'):format(repo.gitdir, key, path)
+  local buf = find_buffer(name)
+  if buf and api.nvim_buf_is_loaded(buf) then
+    return M.hold(buf, false, true)
+  end
+
+  local created = not buf
+  buf = buf or api.nvim_create_buf(false, true)
+  vim.bo[buf].modifiable = true
+  api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  Sources.set_filetype(buf, path)
+  vim.bo[buf].bufhidden = 'wipe'
+  vim.bo[buf].buftype = 'nowrite'
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].modified = false
+  api.nvim_buf_set_name(buf, name)
+  return M.hold(buf, created, false)
+end
+
+--- Materialize a source for a full-file view, preserving live unsaved edits.
+--- By default blob sources are immutable. follow_revision=true reopens their revision
+--- selector, including an editable index buffer, instead of the captured OID.
 --- @async
 --- @param repo Gitsigns.Repo
---- @param oid string
---- @param path string
+--- @param source Gitsigns.DiffSource
+--- @param opts? {follow_revision?: boolean}
 --- @return Gitsigns.BufferHandle?
-function M.blob(repo, oid, path)
-  local buf, created, loaded = blob_buffer(repo, oid, path)
-  if buf then
-    return M.hold(buf, created, loaded)
+function M.open(repo, source, opts)
+  local worktree = source.kind == 'worktree'
+  local special = Sources.is_special(source.mode, worktree)
+  if special then
+    local text = Sources.read_special(repo, source.path, source.mode, source.oid, worktree)
+    if text then
+      return M.snapshot(repo, source.path, text)
+    end
+  end
+
+  if worktree then
+    local path = vim.fs.joinpath(repo.toplevel, source.path)
+    if special then
+      -- With core.symlinks=false Git checks out the link target as text.
+      local stat = vim.uv.fs_lstat(path)
+      if not stat or stat.type ~= 'file' then
+        return
+      end
+    end
+    local buf = vim.fn.bufadd(path)
+    local loaded = api.nvim_buf_is_loaded(buf)
+    vim.fn.bufload(buf)
+    vim.bo[buf].buflisted = true
+    return M.hold(buf, false, loaded)
+  elseif opts and opts.follow_revision and source.revision then
+    return M.revision(repo, source.revision, source.path)
+  else
+    local buf, created, loaded = blob_buffer(repo, source.oid, source.path)
+    if buf then
+      return M.hold(buf, created, loaded)
+    end
   end
 end
 

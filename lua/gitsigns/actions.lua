@@ -60,9 +60,10 @@ local M = {}
 
 --- @class (exact) Gitsigns.DiffPanelOpts
 --- @inlinedoc
---- @field diff? Gitsigns.DiffMode How to display files. Defaults to `'split'`.
+--- @field diff? Gitsigns.DiffMode Layout. Default: `'split'`, or `'unified'` with `patch`.
 --- @field unified? boolean Alias for `diff = 'unified'` when `diff` is omitted.
 --- @field commit? boolean Compare a commit (default: `HEAD`) with its first parent.
+--- @field patch? boolean Open the continuous patch view.
 
 --- @class (exact) Gitsigns.ShowOpts
 --- @inlinedoc
@@ -1011,7 +1012,7 @@ C_meta.show = { raw_args = true }
 ---
 --- `--commit [REV]` compares a commit with its first parent, or the empty
 --- tree for a root commit. It defaults to `HEAD`. Press `<CR>` on the SHA or
---- summary to open the message and `q` in the message to close it. Use
+--- summary in the per-file panel to open the message and `q` to close it. Use
 --- [[gitsigns.show()]] for the full commit and patch.
 ---
 --- File filters ~
@@ -1038,6 +1039,18 @@ C_meta.show = { raw_args = true }
 --- Layout options can go before or after the revision. In Lua, set the
 --- `diff` option to the layout name. `--unified` and `{ unified = true }`
 --- also select the unified layout.
+---
+--- Use `--patch` to append all file diffs into a single buffer, similar to the
+--- output of `git diff` or tools such as `delta`. By default, it shows
+--- unstaged changes, then staged changes. Partially staged files appear in both sections.
+---
+--- - `--diff=unified` / `--diff=split`: layout (default: unified).
+--- - `]f` / `[f`: next / previous file.
+--- - `]c` / `[c`: next / previous hunk, including staged changes.
+--- - `za` on a file header: toggle its fold.
+--- - `<CR>` in the sidebar: jump to the file; `<S-CR>` keeps sidebar focus.
+--- - `<CR>` on a header or code line: open the full file diff in a new tab.
+--- - `q`: return to the review or close it.
 ---
 --- Panel keys ~
 ---
@@ -1124,6 +1137,9 @@ local function parse_diff_options(args)
     if args[i] == '--commit' then
       opts.commit = true
       table.remove(args, i)
+    elseif args[i] == '--patch' then
+      opts.patch = true
+      table.remove(args, i)
     elseif mode then
       --- @cast mode Gitsigns.DiffMode
       opts.diff = mode
@@ -1178,11 +1194,20 @@ C_meta.diff = {
     if not vim.tbl_contains(args, '--') then
       local options = opts.commit and {} or { '--commit' }
       if not opts.diff then
-        vim.list_extend(
-          options,
-          arglead:find('=', 1, true) and { '--diff=none', '--diff=split', '--diff=unified' }
-            or { '--diff=', '--unified' }
-        )
+        if arglead:find('=', 1, true) then
+          if not opts.patch then
+            options[#options + 1] = '--diff=none'
+          end
+          vim.list_extend(options, { '--diff=split', '--diff=unified' })
+        else
+          options[#options + 1] = '--diff='
+        end
+      end
+      if not opts.patch and opts.diff ~= 'none' then
+        options[#options + 1] = '--patch'
+      end
+      if not opts.diff then
+        options[#options + 1] = '--unified'
       end
       for _, option in ipairs(options) do
         if vim.startswith(option, arglead) then

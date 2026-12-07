@@ -86,7 +86,7 @@ end
 --- @param buf integer
 --- @param title string
 --- @param extra? Gitsigns.LineSpec[]
-local function show_help(buf, title, extra)
+function M.show_help(buf, title, extra)
   local popup = require('gitsigns.popup')
   popup.close('diff_help')
 
@@ -594,6 +594,18 @@ function Tree:navigate(count)
   self.on_select(file, true, true)
 end
 
+--- Mark a displayed file without moving an established tree selection.
+--- @param key string
+function Tree:mark_key(key)
+  local node = self.nodes[key]
+  if node and node ~= self.current_file and api.nvim_buf_is_valid(self.buf) then
+    if not self.current_file then
+      api.nvim_win_set_cursor(self.win, { node.lnum, 0 })
+    end
+    self:mark(node)
+  end
+end
+
 --- @private
 function Tree:show_navigation_help()
   local lines = {
@@ -604,7 +616,7 @@ function Tree:show_navigation_help()
   if self.changes then
     lines[#lines + 1] = { { ']c / [c  Next / previous change', {} } }
   end
-  show_help(self.buf, 'File panel', lines)
+  M.show_help(self.buf, 'File panel', lines)
 end
 
 local function close_diff_tab()

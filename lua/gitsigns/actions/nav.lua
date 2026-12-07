@@ -2,6 +2,8 @@ local async = require('gitsigns.async')
 local Hunks = require('gitsigns.hunks')
 local cache = require('gitsigns.cache').cache
 local Popup = require('gitsigns.popup')
+local Navigation = require('gitsigns.navigation')
+local Unified = require('gitsigns.unified')
 
 local api = vim.api
 local min, max = math.min, math.max
@@ -104,20 +106,23 @@ end
 --- @param direction 'first'|'last'|'next'|'prev'
 --- @param opts? Partial<Gitsigns.NavOpts>
 function M.nav_hunk(direction, opts)
-  opts = process_nav_opts(opts)
   local bufnr = api.nvim_get_current_buf()
-  local bcache = cache[bufnr]
-  local view = require('gitsigns.unified').get_view()
-  local hunks --- @type Gitsigns.Hunk.Hunk[]?
-  if view then
-    hunks = view.hunks
-  elseif bcache then
-    hunks = get_nav_hunks(bufnr, opts.target, opts.greedy)
+  local source = Navigation.get_source(bufnr)
+  local target = opts and opts.target or source and source.default_target
+  opts = process_nav_opts(vim.tbl_extend('force', {}, opts or {}))
+  local view = Unified.get_view()
+  local ranges --- @type Gitsigns.NavigationRange[]|Gitsigns.Hunk.Hunk[]
+  if source then
+    ranges = source.ranges(target or opts.target, opts.greedy)
+  elseif view then
+    ranges = view.hunks or {}
+  elseif cache[bufnr] then
+    ranges = get_nav_hunks(bufnr, opts.target, opts.greedy)
   else
     return
   end
 
-  if not hunks or vim.tbl_isempty(hunks) then
+  if vim.tbl_isempty(ranges) then
     if opts.navigation_message then
       api.nvim_echo({ { 'No hunks', 'WarningMsg' } }, false, {})
     end
@@ -130,8 +135,9 @@ function M.nav_hunk(direction, opts)
 
   local forwards = direction == 'next' or direction == 'last'
 
+  local bounds = source and Navigation.range or Navigation.hunk_range
   for _ = 1, opts.count do
-    index = Hunks.find_nearest_hunk(line, hunks, direction, opts.wrap, buf_line_count)
+    index = Navigation.find_nearest(line, ranges, direction, opts.wrap, buf_line_count, bounds)
 
     if not index then
       if opts.navigation_message then
@@ -142,8 +148,15 @@ function M.nav_hunk(direction, opts)
       api.nvim_win_set_cursor(0, { line, col })
       return
     end
-    local hunk = assert(hunks[index])
-    line = forwards and hunk.added.start or hunk.vend
+    local first, last
+    if source then
+      local range = assert(ranges[index]) --[[@as Gitsigns.NavigationRange]]
+      first, last = range.first, range.last
+    else
+      local hunk = assert(ranges[index]) --[[@as Gitsigns.Hunk.Hunk]]
+      first, last = hunk.added.start, hunk.vend
+    end
+    line = forwards and first or last
     -- Project topdelete/EOF-delete hunk coordinates back onto valid cursor rows.
     line = max(min(line, buf_line_count), 1)
   end
@@ -157,28 +170,29 @@ function M.nav_hunk(direction, opts)
   --- @cast col -?
   api.nvim_win_set_cursor(0, { line, col })
 
-  if opts.foldopen then
-    vim.cmd('silent! foldopen!')
-  end
-  require('gitsigns.unified').reveal()
+  if source then
+    source.reveal(line, opts.foldopen)
+  else
+    if opts.foldopen then
+      vim.cmd('silent! foldopen!')
+    end
+    Unified.reveal()
 
-  -- schedule so the cursor change can settle, otherwise the popup might
-  -- appear in the old position
-  async.schedule()
+    -- Let the cursor change settle before moving the preview to the new hunk.
+    async.schedule()
 
-  local Preview = require('gitsigns.actions.preview')
-
-  if should_preview then
-    -- Close the popup in case one is open which will cause it to focus the
-    -- popup
-    Popup.close('hunk')
-    Preview.preview_hunk()
-  elseif Preview.has_preview_inline(bufnr) then
-    Preview.preview_hunk_inline()
+    local Preview = require('gitsigns.actions.preview')
+    if should_preview then
+      -- Close the old popup so the preview command opens one at the new position.
+      Popup.close('hunk')
+      Preview.preview_hunk()
+    elseif Preview.has_preview_inline(bufnr) then
+      Preview.preview_hunk_inline()
+    end
   end
 
   if index and opts.navigation_message then
-    api.nvim_echo({ { ('Hunk %d of %d'):format(index, #hunks), 'None' } }, false, {})
+    api.nvim_echo({ { ('Hunk %d of %d'):format(index, #ranges), 'None' } }, false, {})
   end
 end
 

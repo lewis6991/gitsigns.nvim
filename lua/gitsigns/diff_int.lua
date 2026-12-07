@@ -43,12 +43,13 @@ local M = {}
 --- @alias Gitsigns.Region [integer, string, integer, integer]
 --- @alias Gitsigns.RawHunk [integer, integer, integer, integer]
 
+--- Return the source line ranges of each change.
 ---@param a string
 ---@param b string
 ---@param opts Gitsigns.DiffOpts
 ---@param linematch? boolean
 ---@return Gitsigns.RawHunk[]
-local function run_diff(a, b, opts, linematch)
+function M.run_diff_indices(a, b, opts, linematch)
   local linematch0 --- @type integer?
   if linematch ~= false then
     linematch0 = opts.linematch
@@ -73,7 +74,7 @@ end
 --- @param linematch? boolean
 --- @return Gitsigns.RawHunk[]
 local function run_diff_async(a, b, opts, linematch)
-  return new_thread(run_diff, a, b, opts, linematch)
+  return new_thread(M.run_diff_indices, a, b, opts, linematch)
 end
 
 --- @param fa string[]
@@ -115,7 +116,7 @@ end
 --- @param linematch? boolean
 --- @return Gitsigns.Hunk.Hunk[]
 function M.run_diff(fa, fb, linematch)
-  local run_diff0 = config._threaded_diff and vim.is_thread and run_diff_async or run_diff
+  local run_diff0 = config._threaded_diff and vim.is_thread and run_diff_async or M.run_diff_indices
   local a = table.concat(fa, '\n')
   local b = table.concat(fb, '\n')
   return tohunks(fa, fb, run_diff0(a, b, config.diff_opts, linematch))
@@ -160,46 +161,67 @@ local function denoise_hunks(hunks)
   return ret
 end
 
+--- @param removed string
+--- @param added string
+--- @return Gitsigns.Hunk.Hunk[]
+local function word_hunks(removed, added)
+  local a = split_word_diff_line(removed)
+  local b = split_word_diff_line(added)
+  local hunks = {} --- @type Gitsigns.Hunk.Hunk[]
+  for _, r in ipairs(M.run_diff_indices(a, b, config.diff_opts)) do
+    local rs, rc, as, ac = unpack(r)
+    if rc == 0 then
+      rs = rs + 1
+    end
+    if ac == 0 then
+      as = as + 1
+    end
+    hunks[#hunks + 1] = create_hunk(rs, rc, as, ac)
+  end
+  return denoise_hunks(hunks)
+end
+
 --- @param removed string[]
 --- @param added string[]
+--- @param added_lnum? integer Only compute spans for this added line, relative to the hunk.
 --- @return Gitsigns.Region[] removed
 --- @return Gitsigns.Region[] added
-function M.run_word_diff(removed, added)
-  local adds = {} --- @type Gitsigns.Region[]
+function M.run_word_diff(removed, added, added_lnum)
   local rems = {} --- @type Gitsigns.Region[]
-
-  if #removed ~= #added then
+  local adds = {} --- @type Gitsigns.Region[]
+  if #removed == 0 or #added == 0 then
     return rems, adds
   end
 
-  for i = 1, #removed do
-    local rmd = removed[i] --- @cast rmd -?
-    local add = added[i] --- @cast add -?
-
-    -- pair lines by position
-    local a = split_word_diff_line(rmd)
-    local b = split_word_diff_line(add)
-
-    local hunks = {} --- @type Gitsigns.Hunk.Hunk[]
-    for _, r in ipairs(run_diff(a, b, config.diff_opts)) do
-      local rs, rc, as, ac = r[1], r[2], r[3], r[4]
-
-      -- Balance of the unknown offset done in hunk_func
-      if rc == 0 then
-        rs = rs + 1
-      end
-      if ac == 0 then
-        as = as + 1
-      end
-
-      hunks[#hunks + 1] = create_hunk(rs, rc, as, ac)
+  local blocks = { { 1, #removed, 1, #added } } --- @type Gitsigns.RawHunk[]
+  if #removed ~= #added then
+    -- Match changed lines across insertions and deletions using Neovim's line matcher.
+    local limit = config.diff_opts.linematch or 40
+    if #removed + #added > limit then
+      return rems, adds
     end
+    local opts = vim.tbl_extend('force', config.diff_opts, { linematch = limit }) --[[@as Gitsigns.DiffOpts]]
+    blocks = M.run_diff_indices(
+      table.concat(removed, '\n') .. '\n',
+      table.concat(added, '\n') .. '\n',
+      opts
+    )
+  end
 
-    hunks = denoise_hunks(hunks)
-
-    for _, h in ipairs(hunks) do
-      adds[#adds + 1] = { i, h.type, h.added.start, h.added.start + h.added.count }
-      rems[#rems + 1] = { i, h.type, h.removed.start, h.removed.start + h.removed.count }
+  for _, block in ipairs(blocks) do
+    local old_start, old_count, new_start, new_count = unpack(block)
+    if old_count == new_count then
+      local last = new_start + new_count - 1
+      local first_line = math.max(new_start, added_lnum or new_start)
+      local last_line = math.min(last, added_lnum or last)
+      for new_row = first_line, last_line do
+        local old_row = old_start + new_row - new_start
+        for _, h in ipairs(word_hunks(assert(removed[old_row]), assert(added[new_row]))) do
+          local r, a = h.removed, h.added
+          rems[#rems + 1] = { old_row, h.type, r.start, r.start + r.count }
+          adds[#adds + 1] = { new_row, h.type, a.start, a.start + a.count }
+        end
+      end
     end
   end
   return rems, adds
