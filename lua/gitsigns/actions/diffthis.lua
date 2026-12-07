@@ -353,6 +353,106 @@ function M.create_snapshot_buf(repo, oid, relpath)
   return buf, created, false
 end
 
+--- @class (exact) Gitsigns.IndexBlob
+--- @field gitdir string
+--- @field path string
+--- @field oid string
+--- @field lines string[]
+--- @field fileencoding string
+--- @field fileformat 'unix'|'dos'|'mac'
+--- @field bomb boolean
+--- @field endofline boolean
+
+--- Decode the Git blob without publishing a revision buffer.
+--- @async
+--- @param repo Gitsigns.Repo
+--- @param oid string
+--- @param path string
+--- @return Gitsigns.IndexBlob?
+function M.read_index_blob(repo, oid, path)
+  local text, err = repo:get_file_text(oid, path)
+  async.schedule()
+  if err then
+    message.error('%s', err)
+    return
+  end
+
+  local buf = api.nvim_create_buf(false, true)
+  local ok, blob = pcall(function()
+    populate_revision(buf, text)
+    local bo = vim.bo[buf]
+    return {
+      gitdir = repo.gitdir,
+      path = path,
+      oid = oid,
+      lines = api.nvim_buf_get_lines(buf, 0, -1, false),
+      fileencoding = bo.fileencoding,
+      fileformat = bo.fileformat,
+      bomb = bo.bomb,
+      endofline = bo.endofline,
+    }
+  end)
+  DiffBuffers.discard(buf, true)
+  if ok then
+    return blob
+  end
+  message.error('%s', blob --[[@as string]])
+end
+
+--- @param buf integer
+--- @param blob Gitsigns.IndexBlob
+--- @param edits? Gitsigns.RawHunk[] Leave unchanged lines in place when refreshing.
+local function write_index_blob(buf, blob, edits)
+  local bo = vim.bo[buf]
+  bo.modifiable = true
+  bo.fileencoding = blob.fileencoding
+  bo.fileformat = blob.fileformat
+  bo.bomb = blob.bomb
+  bo.endofline = blob.endofline
+  if edits then
+    for i = #edits, 1, -1 do
+      local old_start, old_count, new_start, new_count = unpack(edits[i])
+      local first = old_count == 0 and old_start or old_start - 1
+      local lines = new_count == 0 and {}
+        or vim.list_slice(blob.lines, new_start, new_start + new_count - 1)
+      api.nvim_buf_set_lines(buf, first, first + old_count, true, lines)
+    end
+  else
+    api.nvim_buf_set_lines(buf, 0, -1, false, blob.lines)
+  end
+  bo.modifiable = false
+  bo.modified = false
+end
+
+--- @param blob Gitsigns.IndexBlob
+--- @return integer
+function M.create_index_preview(blob)
+  local buf = api.nvim_create_buf(false, true)
+  local bo = vim.bo[buf]
+  bo.undolevels = -1
+  bo.buftype = 'nowrite'
+  bo.bufhidden = 'wipe'
+  write_index_blob(buf, blob)
+  api.nvim_buf_set_name(buf, ('gitsigns-index://%s//%d:%s'):format(blob.gitdir, buf, blob.path))
+  bo.filetype = vim.filetype.match({ buf = buf })
+  Status.update(buf, { head = blob.oid })
+  return buf
+end
+
+--- @param buf integer
+--- @param blob Gitsigns.IndexBlob
+function M.update_index_preview(buf, blob)
+  local previous = api.nvim_buf_get_lines(buf, 0, -1, false)
+  -- Use exact line comparisons even when the user's diff options ignore whitespace.
+  --- @diagnostic disable-next-line: deprecated
+  local diff = vim.text and vim.text.diff or vim.diff
+  local edits = diff(table.concat(previous, '\n') .. '\n', table.concat(blob.lines, '\n') .. '\n', {
+    result_type = 'indices',
+  }) --[[@as Gitsigns.RawHunk[] ]]
+  write_index_blob(buf, blob, edits)
+  Status.update(buf, { head = blob.oid })
+end
+
 --- @async
 --- @param base string?
 --- @param opts? Gitsigns.DiffthisOpts
