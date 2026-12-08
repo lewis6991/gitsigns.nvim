@@ -12,6 +12,7 @@ local error_once = require('gitsigns.message').error_once
 local api = vim.api
 
 local namespace = api.nvim_create_namespace('gitsigns_blame')
+local update_tasks = {} --- @type table<integer, Gitsigns.async.Task<nil>?>
 
 local M = {}
 
@@ -172,7 +173,7 @@ end
 --- @param bufnr integer
 local function update(bufnr)
   async.schedule()
-  if not api.nvim_buf_is_valid(bufnr) then
+  if not config.current_line_blame or not api.nvim_buf_is_valid(bufnr) then
     return
   end
 
@@ -220,8 +221,6 @@ local function update(bufnr)
   handle_blame_info(bcache, lnum, blame_info, opts)
 end
 
-local update_throttled = debounce.throttle_async({ hash = 1 }, update)
-
 -- TODO(lewis6991): opts.delay is always defined as the schema set
 -- deep_extend=true
 M.update = debounce.debounce_trailing(
@@ -230,11 +229,30 @@ M.update = debounce.debounce_trailing(
   end,
   --- @param bufnr integer
   function(bufnr)
-    async.run(update_throttled, bufnr):raise_on_error()
+    if update_tasks[bufnr] then
+      return
+    end
+
+    local task = async.run(update, bufnr)
+    update_tasks[bufnr] = task
+    task:await(function(err)
+      if update_tasks[bufnr] ~= task then
+        return
+      end
+      update_tasks[bufnr] = nil
+      if err then
+        error(task:traceback(err), 0)
+      end
+    end)
   end
 )
 
 function M.refresh()
+  for bufnr, task in pairs(update_tasks) do
+    update_tasks[bufnr] = nil
+    task:close()
+  end
+
   for k in pairs(cache) do
     reset(k)
   end

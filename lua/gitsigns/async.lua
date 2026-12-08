@@ -301,6 +301,11 @@ end
 
 --- @param ... any
 function Task:_resume(...)
+  -- An operation without a close handle can still call back after cancellation.
+  if self._closing then
+    return
+  end
+
   --- @diagnostic disable-next-line: assign-type-mismatch
   --- @type [boolean, string|Gitsigns.async.CallbackFn]
   local ret = pack_len(coroutine.resume(self._thread, ...))

@@ -187,6 +187,60 @@ describe('blame', function()
     eq({ available = false, err = 'Buffer is no longer attached' }, result)
   end)
 
+  it('replaces pending current-line blame when its options change', function()
+    setup_gitsigns(test_config)
+    setup_test_repo()
+    edit(test_file)
+    wait_for_attach()
+
+    local positions = exec_lua(function()
+      local async = require('gitsigns.async')
+      local config = require('gitsigns.config').config
+      local api = vim.api
+      local bufnr = api.nvim_get_current_buf()
+      local bcache = assert(require('gitsigns.cache').cache[bufnr])
+      local get_blame = bcache.get_blame
+      local release = async.event()
+      local blame_pending = false
+
+      bcache.get_blame = function(self, ...)
+        self.get_blame = get_blame
+        local blame, err = get_blame(self, ...)
+        blame_pending = true
+        release:wait()
+        return blame, err
+      end
+
+      local function blame_position()
+        local ns = api.nvim_get_namespaces().gitsigns_blame
+        local marks = api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, { details = true })
+        return marks[1] and marks[1][4].virt_text_pos or false
+      end
+
+      config.current_line_blame_opts = { delay = 0, virt_text_pos = 'eol', use_focus = false }
+      config.current_line_blame = true
+      assert(
+        vim.wait(2000, function()
+          return blame_pending
+        end),
+        'The first blame read did not start'
+      )
+
+      config.current_line_blame_opts = { delay = 0, virt_text_pos = 'overlay', use_focus = false }
+
+      -- The replacement must render while the old read is still held.
+      vim.wait(2000, function()
+        return blame_position() == 'overlay'
+      end)
+      local before_release = blame_position()
+      release:set()
+      return { before_release, blame_position() }
+    end)
+
+    eq('overlay', positions[1], 'Refresh did not replace the pending blame')
+    eq('overlay', positions[2], 'The old read overwrote the replacement')
+  end)
+
   it('clears automatic blame quietly when the cache cannot provide blame', function()
     setup_gitsigns(vim.tbl_deep_extend('force', test_config, {
       current_line_blame = true,
