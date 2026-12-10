@@ -194,13 +194,16 @@ end
 local function collect_treesitter(bufnr, row, cols)
   local items = {} --- @type Gitsigns.InspectPosTSItem[]
   local previous = {} --- @type table<string, Gitsigns.InspectPosTSItem>
+  local get_captures = vim.treesitter.get_captures
 
   for i = 1, #cols - 1 do
     local col = assert(cols[i])
     local next_col = assert(cols[i + 1])
     local active = {} --- @type table<string, Gitsigns.InspectPosTSItem>
 
-    for _, capture in pairs(vim.treesitter.get_captures_at_pos(bufnr, row, col)) do
+    local captures = get_captures and get_captures(bufnr, { row, col })
+      or vim.treesitter.get_captures_at_pos(bufnr, row, col)
+    for _, capture in pairs(captures) do
       --- @cast capture Gitsigns.InspectCompatCapture
       local key = capture_key(capture)
       local item = previous[key]
