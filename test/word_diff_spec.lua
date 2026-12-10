@@ -10,7 +10,6 @@ local exec_lua = helpers.exec_lua
 local expectf = helpers.expectf
 local git = helpers.git
 local enable_lua_treesitter_on_filetype = helpers.enable_lua_treesitter_on_filetype
-local require_source_hls = helpers.require_source_hls
 local setup_gitsigns = helpers.setup_gitsigns
 local setup_test_repo = helpers.setup_test_repo
 local test_config = helpers.test_config
@@ -382,8 +381,6 @@ describe('inline preview', function()
   end)
 
   it('replicates deleted highlight stacks in virtual lines', function()
-    require_source_hls()
-
     setup_test_repo({
       test_file_text = {
         'unchanged',
@@ -639,8 +636,6 @@ describe('popup preview', function()
   end)
 
   it('preserves original highlight priorities in popup lines', function()
-    require_source_hls()
-
     setup_test_repo({
       test_file_text = {
         'unchanged',
@@ -750,8 +745,6 @@ describe('popup preview', function()
   end)
 
   it('reuses deleted and added highlight stacks in preview_hunk', function()
-    require_source_hls()
-
     setup_test_repo({
       test_file_text = {
         'unchanged',
@@ -939,8 +932,6 @@ describe('popup preview', function()
   end)
 
   it('keeps delayed source highlights stable across repeated preview_hunk calls', function()
-    require_source_hls()
-
     setup_test_repo({
       test_file_text = {
         'unchanged',
@@ -1015,8 +1006,6 @@ describe('popup preview', function()
   end)
 
   it('keeps source full-line highlights off the synthetic prefix', function()
-    require_source_hls()
-
     setup_test_repo({
       test_file_text = {
         'unchanged',
@@ -1675,8 +1664,6 @@ describe('show_deleted', function()
   end)
 
   it('keeps delayed source highlights across multiple removed hunks', function()
-    require_source_hls()
-
     setup_test_repo({
       test_file_text = {
         'header',

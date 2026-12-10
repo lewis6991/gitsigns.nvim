@@ -494,17 +494,6 @@ function M.expectf(cond, interval)
   cond()
 end
 
---- @return boolean
-function M.supports_source_hls()
-  return M.fn.has('nvim-0.12') == 1
-end
-
-function M.require_source_hls()
-  if not M.supports_source_hls() then
-    M.pending('requires Neovim 0.12+')
-  end
-end
-
 --- @param hl string|string[]?
 --- @param group string
 --- @return boolean

@@ -24,8 +24,6 @@ describe('unified syntax', function()
     },
   }) do
     it('highlights deleted ' .. fixture.name .. ' text on the first render', function()
-      helpers.require_source_hls()
-
       local path = helpers.scratch .. '/' .. fixture.file
       helpers.write_to_file(path, fixture.lines)
       helpers.git('add', fixture.file)

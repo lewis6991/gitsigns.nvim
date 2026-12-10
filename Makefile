@@ -49,15 +49,15 @@ test: nvim-test
 	-@[ -t 0 ] && stty sane || true
 
 .PHONY: test-all
-test-all: test-011 test-012 test-nightly
-
-.PHONY: test-011
-test-011:
-	$(MAKE) test NVIM_TEST_VERSION=v0.11.7
+test-all: test-012 test-013 test-nightly
 
 .PHONY: test-012
 test-012:
 	$(MAKE) test NVIM_TEST_VERSION=v0.12.0
+
+.PHONY: test-013
+test-013:
+	$(MAKE) test NVIM_TEST_VERSION=v0.13.0
 
 .PHONY: test-nightly
 test-nightly:
