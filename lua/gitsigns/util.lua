@@ -120,7 +120,7 @@ function M.iconv(text, from, to)
     return assert(vim.iconv(text, from, to))
   end
 
-  -- Work around a Neovim 0.11/0.12 bug that drops the byte order from 'utf-16be'.
+  -- Work around a Neovim 0.12 bug that drops the byte order from 'utf-16be'.
   -- neovim/neovim#40262. Fixed in 0.13: neovim/neovim#40567
   -- Convert through UTF-16LE and swap bytes to preserve the BOM.
   if from == 'utf-16be' then

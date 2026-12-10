@@ -3,7 +3,6 @@ local api = vim.api
 local Inspect = require('gitsigns.inspect')
 
 local M = {}
-local source_hls_supported = vim.fn.has('nvim-0.12') == 1
 
 --- @class Gitsigns.CapturedSegment
 --- @field start_col integer
@@ -93,12 +92,6 @@ function M.capture_line(bufnr, row, start_col, end_col)
   local end_col0 = end_col or line_len
   local s = clamp(start_col0, 0, line_len)
   local e = clamp(end_col0, s, line_len)
-  if not source_hls_supported then
-    return {
-      text = line:sub(s + 1, e),
-      layers = {},
-    }
-  end
   local inspected = Inspect.inspect_range(bufnr, row, s, e)
 
   return {
@@ -114,7 +107,7 @@ end
 --- @return Gitsigns.CapturedLine[]
 function M.capture_lines(bufnr, start_row, count, opts)
   bufnr = bufnr == 0 and api.nvim_get_current_buf() or bufnr
-  if source_hls_supported and count > 0 then
+  if count > 0 then
     local highlighter = vim.treesitter.highlighter.active[bufnr]
     if highlighter then
       -- Hidden source buffers may not have been parsed by a redraw yet.

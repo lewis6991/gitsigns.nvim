@@ -4,7 +4,6 @@ local clear = helpers.clear
 local eq = helpers.eq
 local exec_lua = helpers.exec_lua
 local setup_path = helpers.setup_path
-local supports_source_hls = helpers.supports_source_hls
 
 helpers.env()
 
@@ -41,12 +40,6 @@ describe('render capture', function()
     end)
 
     eq('abcdef', text)
-
-    if not supports_source_hls() then
-      eq(0, #layers)
-      eq({}, stack)
-      return
-    end
 
     eq(3, #layers)
 
@@ -85,12 +78,6 @@ describe('render capture', function()
       local line = Capture.capture_line(0, 0)
       return line.layers, Capture.hl_stack_at(line, 2)
     end)
-
-    if not supports_source_hls() then
-      eq(0, #layers)
-      eq({}, stack)
-      return
-    end
 
     eq(1, #layers)
     eq({ 'ErrorMsg' }, stack)

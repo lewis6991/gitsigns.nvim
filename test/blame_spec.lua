@@ -9,7 +9,6 @@ local exec_lua = helpers.exec_lua
 local expectf = helpers.expectf
 local feed = helpers.feed
 local git = helpers.git
-local require_source_hls = helpers.require_source_hls
 local setup_gitsigns = helpers.setup_gitsigns
 local setup_test_repo = helpers.setup_test_repo
 local test_config = helpers.test_config
@@ -600,8 +599,6 @@ describe('blame', function()
   end)
 
   it('reuses source highlight stacks in the full blame popup hunk', function()
-    require_source_hls()
-
     setup_test_repo({
       test_file_text = {
         'local foo = 1',
