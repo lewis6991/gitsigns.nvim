@@ -248,6 +248,31 @@ function M.noautocmd(events, f)
   vim.o.eventignore = ei
 end
 
+--- Install a normal-mode mapping in the current buffer and return its cleanup.
+--- @param key string
+--- @param callback fun()
+--- @param desc string
+--- @return fun()
+function M.temporary_normal_mapping(key, callback, desc)
+  local api, fn = vim.api, vim.fn
+  local buf = api.nvim_get_current_buf()
+  local previous = fn.maparg(key, 'n', false, true)
+  vim.keymap.set('n', key, callback, { buffer = buf, desc = desc })
+  return function()
+    if api.nvim_buf_is_valid(buf) then
+      api.nvim_buf_call(buf, function()
+        -- Preserve mappings installed by the user since entering the window.
+        if fn.maparg(key, 'n', false, true).callback == callback then
+          vim.keymap.del('n', key, { buffer = buf })
+          if previous.buffer == 1 then
+            fn.mapset('n', false, previous)
+          end
+        end
+      end)
+    end
+  end
+end
+
 --- @param time number
 --- @param divisor integer
 --- @param time_word string
