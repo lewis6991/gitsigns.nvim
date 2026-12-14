@@ -262,10 +262,10 @@ function DiffPanel:file_buffer(entry, side, section)
     end
 
     if from_index then
-      return diffthis.create_snapshot_buf(repo, entry.old_oid, path)
+      return DiffBuffers.create_snapshot_buf(repo, entry.old_oid, path)
     end
 
-    local _, bufnr, created, loaded = diffthis.create_revision_buf(repo, assert(revision), path)
+    local _, bufnr, created, loaded = DiffBuffers.create_revision_buf(repo, assert(revision), path)
     return bufnr, created, loaded
   end
 

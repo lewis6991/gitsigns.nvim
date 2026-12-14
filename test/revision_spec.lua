@@ -384,7 +384,7 @@ describe('revision buffers', function()
         .run(function()
           local repo = assert(require('gitsigns.git.repo').get(root))
           local _, buf =
-            require('gitsigns.actions.diffthis').create_revision_buf(repo, 'HEAD~1', 'old.txt')
+            require('gitsigns.diff_buffers').create_revision_buf(repo, 'HEAD~1', 'old.txt')
           vim.api.nvim_set_current_buf(assert(buf))
           repo:unref()
         end)
