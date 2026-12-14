@@ -94,4 +94,14 @@ function M.populate(bufnr, text, bcache, relpath, filter)
   return text_format
 end
 
+--- Set the filetype when detection is available for this diff buffer.
+--- @param bufnr integer
+--- @param path? string
+function M.set_filetype(bufnr, path)
+  local ok, filetype = pcall(vim.filetype.match, { buf = bufnr, filename = path })
+  if ok then
+    vim.bo[bufnr].filetype = filetype or ''
+  end
+end
+
 return M

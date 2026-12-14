@@ -2,17 +2,14 @@ local async = require('gitsigns.async')
 local config = require('gitsigns.config').config
 local DiffBuffers = require('gitsigns.diff_buffers')
 local Sources = require('gitsigns.diff_sources')
+local Status = require('gitsigns.status')
 local message = require('gitsigns.message')
 local util = require('gitsigns.util')
-local Status = require('gitsigns.status')
 local Unified = require('gitsigns.unified')
-
 local cache = require('gitsigns.cache').cache
 local log = require('gitsigns.debug.log')
 local throttle_async = require('gitsigns.debounce').throttle_async
-
 local api = vim.api
-
 local M = {}
 
 --- @class (exact) Gitsigns.IndexBlob
@@ -39,7 +36,8 @@ function M.read_index_blob(repo, oid, path)
     return
   end
 
-  local buf = api.nvim_create_buf(false, true)
+  local scratch = DiffBuffers.hold(api.nvim_create_buf(false, true), true)
+  local buf = scratch.buf
   local ok, blob = pcall(function()
     Sources.populate(buf, text)
     local bo = vim.bo[buf]
@@ -54,7 +52,7 @@ function M.read_index_blob(repo, oid, path)
       endofline = bo.endofline,
     }
   end)
-  DiffBuffers.discard(buf, true)
+  scratch:release()
   if ok then
     return blob
   end
@@ -87,7 +85,7 @@ local function write_index_blob(buf, blob, edits)
 end
 
 --- @param blob Gitsigns.IndexBlob
---- @return integer
+--- @return Gitsigns.BufferHandle?
 function M.create_index_preview(blob)
   local buf = api.nvim_create_buf(false, true)
   local bo = vim.bo[buf]
@@ -96,9 +94,11 @@ function M.create_index_preview(blob)
   bo.bufhidden = 'wipe'
   write_index_blob(buf, blob)
   api.nvim_buf_set_name(buf, ('gitsigns-index://%s//%d:%s'):format(blob.gitdir, buf, blob.path))
-  bo.filetype = vim.filetype.match({ buf = buf })
+  Sources.set_filetype(buf)
   Status.update(buf, { head = blob.oid })
-  return buf
+  if api.nvim_buf_is_valid(buf) then
+    return DiffBuffers.hold(buf, true)
+  end
 end
 
 --- @param buf integer
@@ -122,26 +122,33 @@ local function diffthis_rev(base, opts)
   local bufnr = api.nvim_get_current_buf()
   local git_obj = assert(cache[bufnr]).git_obj
 
-  local _, dbuf, created, loaded =
-    DiffBuffers.create_revision_buf(git_obj.repo, base, assert(git_obj.relpath), bufnr)
-  if not dbuf then
+  local ref = DiffBuffers.revision(git_obj.repo, base, assert(git_obj.relpath), bufnr)
+  if not ref then
     return
   end
 
+  local dbuf = ref.buf
   opts = opts or {}
 
   local cwin = api.nvim_get_current_win()
 
+  local ok, err = pcall(function()
+    if opts.unified then
+      Unified.show(cwin, dbuf)
+    else
+      util.open_buf(dbuf, 'diffsplit', {
+        vertical = opts.vertical,
+        split = opts.split or config.diffthis.split,
+      })
+    end
+  end)
+  ref:release()
+  if not ok then
+    error(err, 0)
+  end
   if opts.unified then
-    Unified.show(cwin, dbuf, created, loaded)
     return
   end
-
-  util.open_buf(dbuf, 'diffsplit', {
-    vertical = opts.vertical,
-    split = opts.split or config.diffthis.split,
-  })
-
   api.nvim_set_current_win(cwin)
 
   -- Reset 'diff' option for the current window if the diff buffer is hidden
@@ -220,15 +227,20 @@ function M.show(ref, opts)
   end
 
   local git_obj = cache[bufnr].git_obj
-  local bufname, dbuf =
-    DiffBuffers.create_revision_buf(git_obj.repo, ref, opts.path or assert(git_obj.relpath), bufnr)
-  if not bufname then
+  local handle =
+    DiffBuffers.revision(git_obj.repo, ref, opts.path or assert(git_obj.relpath), bufnr)
+  if not handle then
     log.dprint('No bufname for revision ' .. tostring(ref))
     return false
   end
 
+  local bufname = api.nvim_buf_get_name(handle.buf)
   log.dprint('bufname ' .. bufname)
-  util.open_buf(assert(dbuf), opts.open or 'edit')
+  local ok, err = pcall(util.open_buf, handle.buf, opts.open or 'edit')
+  handle:release()
+  if not ok then
+    error(err, 0)
+  end
 
   -- Wait for the buffer to attach in case the user passes a callback that
   -- requires the buffer to be attached.

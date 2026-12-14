@@ -66,6 +66,34 @@ describe('revision buffers', function()
     eq(-1, helpers.fn.bufwinid(revision))
   end)
 
+  it('releases a unified comparison when its window changes buffers', function()
+    helpers.write_to_file(helpers.test_file, { 'changed' })
+    helpers.edit(helpers.test_file)
+    helpers.wait_for_attach()
+    local source = api.nvim_get_current_buf()
+    api.nvim_set_option_value('bufhidden', 'hide', { buf = source })
+    api.nvim_command('Gitsigns diffthis unified=true')
+    local base
+    helpers.expectf(function()
+      base = exec_lua(function()
+        local view = require('gitsigns.unified').get_view()
+        return view and view.base
+      end)
+      assert(base)
+    end)
+    api.nvim_command('enew')
+    helpers.expectf(function()
+      eq(false, api.nvim_buf_is_valid(base))
+      eq(true, api.nvim_buf_is_loaded(source))
+      eq(
+        false,
+        exec_lua(function(buf)
+          return require('gitsigns.unified').is_active(buf)
+        end, source)
+      )
+    end)
+  end)
+
   it('opens a split diff for a file with a # in its path', function()
     local dir = helpers.scratch .. '/folder#78'
     local file = dir .. '/file.txt'
@@ -383,9 +411,9 @@ describe('revision buffers', function()
       require('gitsigns.async')
         .run(function()
           local repo = assert(require('gitsigns.git.repo').get(root))
-          local _, buf =
-            require('gitsigns.diff_buffers').create_revision_buf(repo, 'HEAD~1', 'old.txt')
-          vim.api.nvim_set_current_buf(assert(buf))
+          local ref = assert(require('gitsigns.diff_buffers').revision(repo, 'HEAD~1', 'old.txt'))
+          vim.api.nvim_set_current_buf(ref.buf)
+          ref:release()
           repo:unref()
         end)
         :wait(5000)
