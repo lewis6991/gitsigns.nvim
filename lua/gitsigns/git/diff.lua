@@ -2,11 +2,9 @@ local util = require('gitsigns.util')
 local FileMode = require('gitsigns.git').FileMode
 local uv = vim.uv
 
---- @alias Gitsigns.DiffSectionKind 'unstaged'|'staged'
+local M = {}
 
---- @class (exact) Gitsigns.DiffSection
---- @field kind? Gitsigns.DiffSectionKind Nil for an explicit revision comparison.
---- @field entries Gitsigns.DiffEntry[]
+--- @alias Gitsigns.DiffSectionKind 'unstaged'|'staged'
 
 --- @class (exact) Gitsigns.DiffEntry
 --- @field path string
@@ -14,11 +12,9 @@ local uv = vim.uv
 --- @field status string One column per comparison, or two columns for an explicit base vs worktree.
 --- @field index_paths? string[]
 --- @field worktree_paths? string[]
---- @field old_mode string
---- @field mode string
+--- @field before Gitsigns.DiffSource
+--- @field after Gitsigns.DiffSource
 --- @field worktree_mode? string Preview target for a staged row.
---- @field old_oid string
---- @field oid string
 --- @field added integer? Nil for binary files.
 --- @field removed integer? Nil for binary files.
 
@@ -30,6 +26,24 @@ local uv = vim.uv
 --- @field ours_mode? string Stage 2 mode for an unmerged path.
 --- @field ours_oid? string Stage 2 object ID for an unmerged path.
 
+--- A source identifies saved content independently of the view which opens it.
+--- @class (exact) Gitsigns.DiffSource
+--- @field kind 'missing'|'blob'|'worktree'
+--- @field path string
+--- @field mode string
+--- @field oid string
+--- @field revision? string
+
+--- @class (exact) Gitsigns.DiffSection
+--- @field kind? Gitsigns.DiffSectionKind
+--- @field entries Gitsigns.DiffEntry[] Files in directory-first order.
+
+--- @class (exact) Gitsigns.DiffComparison
+--- @field base? string
+--- @field target? string
+--- @field sections Gitsigns.DiffSection[]
+--- @field commit? string[]
+
 --- @async
 --- @param repo Gitsigns.Repo
 --- @param args string[]
@@ -39,7 +53,6 @@ local function command(repo, args, opts)
   opts = opts or {}
   opts.ignore_error = true
 
-  -- Normalize line endings in metadata; raw filename records opt out.
   local out, err, code = repo:command(args, opts)
   if code ~= 0 then
     error(err or 'Unable to read revision', 0)
@@ -59,14 +72,31 @@ local function resolve(repo, revision)
   return assert(command(repo, { 'rev-parse', '--verify', revision .. '^0' })[1])
 end
 
+--- @param path string
+--- @param mode string
+--- @param oid string
+--- @param revision? string
+--- @return Gitsigns.DiffSource
+local function source(path, mode, oid, revision)
+  return {
+    kind = mode == FileMode.missing and 'missing' or (revision and 'blob' or 'worktree'),
+    path = path,
+    mode = mode,
+    oid = oid,
+    revision = revision,
+  }
+end
+
 --- Read raw changes and their diffstats from the same Git invocation.
 --- @async
 --- @param repo Gitsigns.Repo
 --- @param args string[]
 --- @param paths string[]
+--- @param base? string
+--- @param target? string
 --- @return Gitsigns.DiffEntry[]
 --- @return table<string, Gitsigns.DiffEntry>
-local function read_diff(repo, args, paths)
+local function read_diff(repo, args, paths, base, target)
   local out = command(
     repo,
     util.flatten({
@@ -106,10 +136,8 @@ local function read_diff(repo, args, paths)
       path = path,
       oldpath = oldpath,
       status = status:sub(1, 1),
-      old_mode = assert(old_mode),
-      mode = assert(mode),
-      old_oid = assert(old_oid),
-      oid = assert(oid),
+      before = source(oldpath or path, assert(old_mode), assert(old_oid), base),
+      after = source(path, assert(mode), assert(oid), target),
     }
     entries[#entries + 1] = entry
     by_path[path] = entry
@@ -236,16 +264,14 @@ local function add_untracked(repo, path, entries, by_path)
   local entry = by_path[path]
   if entry then
     -- A staged deletion can have an untracked replacement at the same path.
-    entry.mode = mode
+    entry.after = source(path, mode, '')
     entry.status = entry.status:sub(1, 1) .. '?'
   else
     entry = {
       path = path,
       status = '??',
-      old_mode = FileMode.missing,
-      mode = mode,
-      old_oid = '',
-      oid = '',
+      before = source(path, FileMode.missing, ''),
+      after = source(path, mode, ''),
     }
     entries[#entries + 1] = entry
     by_path[path] = entry
@@ -257,7 +283,7 @@ local function add_untracked(repo, path, entries, by_path)
   else
     -- The index omits these paths. Compare replacements directly with
     -- their old blob, and new files with an empty file.
-    local sides = entry.old_mode ~= FileMode.missing and { entry.old_oid, '--', './' .. path }
+    local sides = entry.before.mode ~= FileMode.missing and { entry.before.oid, '--', './' .. path }
       or { '--no-index', '--', '/dev/null', './' .. path }
     local stats, stats_err, code = repo:command(
       util.flatten({ 'diff', '--numstat', '-z', sides }),
@@ -285,8 +311,8 @@ local function read_worktree_diff(repo, base, git_opts, paths)
   -- Exclude raw U records. For conflicts Git can emit a second record with
   -- the actual diff against our side, which supplies the modes and diffstat.
   local args = { git_opts, 'diff', '--diff-filter=u', '--ita-invisible-in-index' }
-  local unstaged, unstaged_by_path = read_diff(repo, util.flatten({ args, '--ours' }), paths)
-  local staged = read_diff(repo, util.flatten({ args, '--cached', base }), paths)
+  local unstaged, unstaged_by_path = read_diff(repo, util.flatten({ args, '--ours' }), paths, ':0')
+  local staged = read_diff(repo, util.flatten({ args, '--cached', base }), paths, base, ':0')
 
   for _, change in ipairs(read_status(repo, git_opts, paths)) do
     if change.status == '??' then
@@ -298,15 +324,14 @@ local function read_worktree_diff(repo, base, git_opts, paths)
       local entry = unstaged_by_path[change.path]
       if entry then
         entry.status = 'U'
+        entry.before.revision = ':2'
       else
         -- Keep unresolved paths visible even when they match our side exactly.
         unstaged[#unstaged + 1] = {
           path = change.path,
           status = 'U',
-          old_mode = change.ours_mode,
-          old_oid = assert(change.ours_oid),
-          mode = assert(change.mode),
-          oid = '',
+          before = source(change.path, change.ours_mode, assert(change.ours_oid), ':2'),
+          after = source(change.path, assert(change.mode), ''),
           added = 0,
           removed = 0,
         }
@@ -316,7 +341,7 @@ local function read_worktree_diff(repo, base, git_opts, paths)
 
   -- Staged rows describe the index and display the working file.
   for _, entry in ipairs(staged) do
-    entry.worktree_mode = worktree_mode(repo.toplevel .. '/' .. entry.path, entry.mode)
+    entry.worktree_mode = worktree_mode(repo.toplevel .. '/' .. entry.path, entry.after.mode)
       or FileMode.missing
   end
 
@@ -328,20 +353,13 @@ end
 
 --- @async
 --- @param repo Gitsigns.Repo
---- @param revision? string
---- @param paths? string[] Git pathspecs.
---- @param cwd? string Directory from which paths were supplied.
---- @param show_commit? boolean Compare a commit with its first parent.
---- @return string? base Base revision; nil when showing a root commit.
---- @return string? target Target revision; nil for the working tree.
---- @return Gitsigns.DiffSection[] sections
---- @return string[]? commit Summary, author, date, and message for a single commit.
-return function(repo, revision, paths, cwd, show_commit)
-  paths = paths or {}
-
+--- @param paths string[]
+--- @param cwd? string
+--- @return string[]
+local function path_options(repo, paths, cwd)
   -- Use Git's path format (POSIX for MSYS2) so it can find cwd within the
   -- worktree and apply pathspec prefixes when running from a subdirectory.
-  local git_opts = #paths > 0
+  return #paths > 0
       and {
         '--no-literal-pathspecs',
         '--work-tree',
@@ -350,7 +368,16 @@ return function(repo, revision, paths, cwd, show_commit)
         cwd or vim.fn.getcwd(),
       }
     or {}
+end
 
+--- @async
+--- @param repo Gitsigns.Repo
+--- @param revision? string
+--- @param show_commit? boolean
+--- @return string? base Nil when showing a root commit.
+--- @return string? target Nil for the working tree.
+--- @return string[]? commit Summary, author, date, and message for a single commit.
+local function resolve_comparison(repo, revision, show_commit)
   -- Resolve revision arguments before reading the compared paths.
   local from, dots, to
   if revision then
@@ -370,7 +397,6 @@ return function(repo, revision, paths, cwd, show_commit)
     -- Hash the empty tree without writing an object, for repositories without commits.
     base = code == 0 and head[1]
       or repo:command({ 'hash-object', '-t', 'tree', '--stdin' }, { stdin = '' })[1]
-    return base, nil, read_worktree_diff(repo, assert(base), git_opts, paths)
   elseif from then
     base, target = resolve(repo, from), resolve(repo, assert(to))
     if dots == '...' then
@@ -379,17 +405,63 @@ return function(repo, revision, paths, cwd, show_commit)
   else
     base = resolve(repo, revision)
   end
+  return base, target, commit
+end
+
+--- @param base? string
+--- @param target? string
+--- @return string[]
+local function comparison_args(base, target)
+  if target then
+    return util.flatten({ 'diff-tree', '--root', '--no-commit-id', '-r', base, target })
+  end
+  return { 'diff', base }
+end
+
+--- Compare paths one level at a time, with directories before files.
+--- @param a Gitsigns.DiffEntry
+--- @param b Gitsigns.DiffEntry
+--- @return boolean
+function M.compare_entries(a, b)
+  local ap = vim.split(a.path, '/', { plain = true })
+  local bp = vim.split(b.path, '/', { plain = true })
+
+  for i = 1, math.min(#ap, #bp) do
+    if (i < #ap) ~= (i < #bp) then
+      return i < #ap
+    end
+    if ap[i] ~= bp[i] then
+      return ap[i] < bp[i]
+    end
+  end
+
+  return a.path < b.path
+end
+
+--- Read saved comparisons for every review layout, including untracked and unresolved paths.
+--- @async
+--- @param repo Gitsigns.Repo
+--- @param revision? string
+--- @param paths? string[] Git pathspecs.
+--- @param cwd? string Directory from which paths were supplied.
+--- @param show_commit? boolean Compare a commit with its first parent.
+--- @return Gitsigns.DiffComparison
+function M.read(repo, revision, paths, cwd, show_commit)
+  paths = paths or {}
+  local git_opts = path_options(repo, paths, cwd)
+  local base, target, commit = resolve_comparison(repo, revision, show_commit)
+
+  if not revision and not show_commit then
+    local sections = read_worktree_diff(repo, assert(base), git_opts, paths)
+    for _, section in ipairs(sections) do
+      table.sort(section.entries, M.compare_entries)
+    end
+    return { base = base, sections = sections }
+  end
 
   -- This diff supplies the file list and stats for the selected comparison.
-  local entries, by_path = read_diff(
-    repo,
-    util.flatten({
-      git_opts,
-      target and { 'diff-tree', '--root', '--no-commit-id', '-r', base, target }
-        or { 'diff', base },
-    }),
-    paths
-  )
+  local entries, by_path =
+    read_diff(repo, util.flatten({ git_opts, comparison_args(base, target) }), paths, base, target)
 
   -- Staging status is always relative to HEAD/index, even for an older display base.
   if not target then
@@ -419,10 +491,8 @@ return function(repo, revision, paths, cwd, show_commit)
           entry = {
             path = path,
             status = change.status,
-            old_mode = mode or FileMode.missing,
-            old_oid = oid or '',
-            mode = assert(change.mode),
-            oid = '',
+            before = source(path, mode or FileMode.missing, oid or '', base),
+            after = source(path, assert(change.mode), ''),
             added = 0,
             removed = 0,
           }
@@ -445,5 +515,8 @@ return function(repo, revision, paths, cwd, show_commit)
     end
   end
 
-  return base, target, { { entries = entries } }, commit
+  table.sort(entries, M.compare_entries)
+  return { base = base, target = target, sections = { { entries = entries } }, commit = commit }
 end
+
+return M
