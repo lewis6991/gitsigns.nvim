@@ -50,7 +50,7 @@ local uv = vim.uv
 --- @field file? boolean Whether the displayed view is a file comparison.
 --- @field tree Gitsigns.FileTree
 --- @field scratch table<string, integer>
---- @field retained table<integer, boolean>
+--- @field retained table<integer, Gitsigns.BufferHandle>
 --- @field active_action? Gitsigns.DiffAction|'diff_keep_focus'
 --- @field pending_refresh? boolean
 --- @field pending_action? Gitsigns.DiffRequest
@@ -77,9 +77,7 @@ end
 --- @param entry Gitsigns.DiffEntry
 --- @param side 'base'|'target'
 --- @param section? Gitsigns.DiffSectionKind
---- @return integer? bufnr
---- @return boolean? created Whether this call created a disposable buffer.
---- @return boolean? loaded Whether the buffer was already loaded.
+--- @return Gitsigns.BufferHandle?
 function DiffPanel:file_buffer(entry, side, section)
   local repo = self.repo
   local is_base = side == 'base'
@@ -99,22 +97,21 @@ function DiffPanel:file_buffer(entry, side, section)
 
       fn.bufload(buf)
       vim.bo[buf].buflisted = true
-      return buf, false, loaded
+      return DiffBuffers.hold(buf, false, loaded)
     end
 
     if from_index then
-      return DiffBuffers.create_snapshot_buf(repo, entry.before.oid, path)
+      return DiffBuffers.blob(repo, entry.before.oid, path)
     end
 
-    local _, bufnr, created, loaded = DiffBuffers.create_revision_buf(repo, assert(revision), path)
-    return bufnr, created, loaded
+    return DiffBuffers.revision(repo, assert(revision), path)
   end
 
   -- Special file types need synthetic contents, retained for the same review lifetime.
   local key = table.concat({ revision or '', mode, path }, '\0')
   local bufnr = self.scratch[key] --- @type integer?
   if bufnr and api.nvim_buf_is_loaded(bufnr) and not worktree then
-    return bufnr, false, true
+    return DiffBuffers.hold(bufnr, false, true)
   end
 
   local text = {} --- @type string[]
@@ -168,7 +165,7 @@ function DiffPanel:file_buffer(entry, side, section)
     vim.bo[bufnr].modified = false
   end
 
-  return bufnr, created, loaded
+  return DiffBuffers.hold(bufnr, created, loaded)
 end
 
 --- Show a commit message or file diff beside the panel, recreating closed splits.
@@ -247,35 +244,46 @@ function DiffPanel:show_buffers(preview, jump, keep_focus)
 
   local previous = self.preview
   self.preview = preview
-  local old_base = previous and previous.base_buf
   local old_row = previous and previous.node
-  if old_base and old_base ~= preview.base_buf and old_row and old_row.section == 'unstaged' then
-    -- Release the previous index buffer when switching comparisons.
-    self.retained[old_base] = nil
-    DiffBuffers.release(old_base)
+  if previous and old_row then
+    if old_row.section == 'unstaged' then
+      self:release_preview_buffer(previous.base_buf, preview)
+    end
   end
   return true
 end
 
---- Keep this buffer loaded until the last panel using it closes.
+--- Keep one reference per buffer for the lifetime of this panel.
 --- @private
---- @param buf integer
---- @param created boolean?
---- @param loaded boolean?
-function DiffPanel:retain(buf, created, loaded)
-  if self.retained[buf] then
-    vim.bo[buf].bufhidden = 'hide'
+--- @param ref Gitsigns.BufferHandle
+function DiffPanel:retain(ref)
+  if self.retained[ref.buf] then
+    ref:release()
   else
-    DiffBuffers.retain(buf, created, loaded)
-    self.retained[buf] = true
+    self.retained[ref.buf] = ref
+  end
+end
+
+--- Release a previous preview buffer when neither side still uses it.
+--- @private
+--- @param buf?    integer
+--- @param preview Gitsigns.DiffPreview
+function DiffPanel:release_preview_buffer(buf, preview)
+  if buf and buf ~= preview.base_buf and buf ~= preview.right_buf then
+    local ref = self.retained[buf]
+    if ref then
+      self.retained[buf] = nil
+      ref:release()
+    end
   end
 end
 
 --- @package
 function DiffPanel:release()
-  for buf in pairs(self.retained) do
-    DiffBuffers.release(buf)
+  for _, ref in pairs(self.retained) do
+    ref:release()
   end
+  self.retained = {}
 end
 
 --- Compare the file data that determines which buffers the diff displays.
@@ -393,15 +401,18 @@ function DiffPanel:refresh_file(preview, current)
   end
   if not can_update_index(buf) then
     local replacement = diffthis.create_index_preview(blob)
-    if not api.nvim_buf_is_valid(replacement) or self:active_preview() ~= preview then
-      DiffBuffers.discard(replacement, true)
+    if not replacement then
+      return
+    end
+    if self:active_preview() ~= preview then
+      replacement:release()
       return
     end
 
-    self:retain(replacement, true)
+    self:retain(replacement)
     self:show_buffers({
       right_buf = preview.right_buf,
-      base_buf = replacement,
+      base_buf = replacement.buf,
       node = current,
       base = self.base,
       index_path = blob.path,
@@ -459,8 +470,10 @@ function DiffPanel:refresh()
 
   if target_mode(entry) == FileMode.symlink then
     -- Git can report the same zero OID after the working link target changes.
-    local buf, created = self:file_buffer(entry, 'target')
-    DiffBuffers.discard(buf, created)
+    local ref = self:file_buffer(entry, 'target')
+    if ref then
+      ref:release()
+    end
   end
   preview.node = current
 end
@@ -522,8 +535,8 @@ end
 --- @param keep_focus? boolean
 --- @param refresh? boolean Update an existing comparison without jumping to a hunk.
 function DiffPanel:open_file(how, node, keep_focus, refresh)
-  local tree = self.tree
   local compare = how == 'diff' or how == 'navigate'
+  local tree = self.tree
   if how == 'diff' and tree.commit and api.nvim_win_get_cursor(tree.win)[1] <= 2 then
     local buf, created, loaded = require('gitsigns.actions.show_commit').create_buf(
       self.repo,
@@ -531,7 +544,7 @@ function DiffPanel:open_file(how, node, keep_focus, refresh)
       tree.commit
     )
 
-    self:retain(buf, created, loaded)
+    self:retain(DiffBuffers.hold(buf, created, loaded))
     if self:show_buffers({ right_buf = buf }, nil, keep_focus) then
       tree:mark()
     end
@@ -547,10 +560,9 @@ function DiffPanel:open_file(how, node, keep_focus, refresh)
 
   -- Read the requested sides before changing windows; either read may yield to the user.
   local show_diff = compare and self.diff ~= 'none'
-  local buf, created, loaded =
-    self:file_buffer(entry, how == 'base' and 'base' or 'target', section)
-
-  local old_buf, old_created, old_loaded
+  local ref = self:file_buffer(entry, how == 'base' and 'base' or 'target', section)
+  local buf, loaded = ref and ref.buf, ref and ref.loaded
+  local old_ref, old_buf
 
   local index_path = compare and self:index_path(node) or nil
 
@@ -561,19 +573,24 @@ function DiffPanel:open_file(how, node, keep_focus, refresh)
   local jump = not refresh and (not loaded or resume)
   local read_base = compare and (show_diff or jump)
   if buf and read_base then
-    if index_path then
+    local ok, result = pcall(function()
+      if not index_path then
+        return self:file_buffer(entry, 'base', section)
+      end
       old_buf = self:find_index_preview_buf(entry.before.oid, index_path)
-      if old_buf then
-        old_loaded = true
-      else
+      if not old_buf then
         local blob = diffthis.read_index_blob(self.repo, entry.before.oid, index_path)
         if blob and api.nvim_buf_is_valid(buf) and self:can_open_file(refresh) then
-          old_buf, old_created = diffthis.create_index_preview(blob), true
+          return diffthis.create_index_preview(blob)
         end
       end
-    else
-      old_buf, old_created, old_loaded = self:file_buffer(entry, 'base', section)
+    end)
+    if not ok then
+      assert(ref):release()
+      error(result, 0)
     end
+    old_ref = result
+    old_buf = old_ref and old_ref.buf or old_buf
   end
 
   -- Discard newly created buffers when a read or its destination is invalid.
@@ -583,20 +600,24 @@ function DiffPanel:open_file(how, node, keep_focus, refresh)
     or (read_base and (not old_buf or not api.nvim_buf_is_valid(old_buf)))
     or not self:can_open_file(refresh)
   then
-    DiffBuffers.discard(buf, created)
-    DiffBuffers.discard(old_buf, old_created)
+    if ref then
+      ref:release()
+    end
+    if old_ref then
+      old_ref:release()
+    end
     return
   end
 
-  self:retain(buf, created, loaded)
+  self:retain(assert(ref))
   if not compare then
     vim.cmd.tabnew()
     api.nvim_win_set_buf(0, buf)
     return
   end
 
-  if old_buf then
-    self:retain(old_buf, old_created, old_loaded)
+  if old_ref then
+    self:retain(old_ref)
   end
 
   local first_hunk

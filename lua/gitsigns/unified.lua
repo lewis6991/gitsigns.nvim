@@ -15,6 +15,7 @@ local M = {}
 --- @class Gitsigns.UnifiedView
 --- @field buf integer
 --- @field base integer
+--- @field base_ref Gitsigns.BufferHandle
 --- @field ns integer
 --- @field hunks Gitsigns.Hunk.Hunk[]?
 --- @field previews Gitsigns.UnifiedPreview[]?
@@ -44,7 +45,7 @@ function M.close(win, keep_base)
     api.nvim_buf_clear_namespace(view.buf, view.ns, 0, -1)
   end
 
-  DiffBuffers.release(view.base, view.base == keep_base)
+  view.base_ref:release(view.base == keep_base)
 end
 
 --- @param win? integer
@@ -215,22 +216,26 @@ end
 --- @async
 --- @param win integer
 --- @param base_buf integer
---- @param created? boolean
---- @param loaded? boolean
 --- @return Gitsigns.UnifiedView
-function M.show(win, base_buf, created, loaded)
-  DiffBuffers.retain(base_buf, created, loaded)
+function M.show(win, base_buf)
+  local ref = DiffBuffers.hold(base_buf)
   M.close(win)
 
   local buf = api.nvim_win_get_buf(win)
   local ns = api.nvim_create_namespace('gitsigns_unified_' .. win)
   api.nvim__ns_set(ns, { wins = { win } })
-  local view = { buf = buf, base = base_buf, ns = ns }
+  local view = { buf = buf, base = base_buf, base_ref = ref, ns = ns }
   views[win] = view
   require('gitsigns.actions.preview').clear_preview_inline(buf)
   watch(buf)
   watch(base_buf)
-  update(win)
+  local ok, err = pcall(update, win)
+  if not ok then
+    if views[win] == view then
+      M.close(win)
+    end
+    error(err, 0)
+  end
   return view
 end
 
@@ -256,8 +261,9 @@ require('gitsigns.manager').on_win(function(ctx)
   return false
 end)
 
+local group = api.nvim_create_augroup('gitsigns.unified', {})
 api.nvim_create_autocmd('WinClosed', {
-  group = api.nvim_create_augroup('gitsigns.unified', {}),
+  group = group,
   callback = function(args)
     M.close(assert(tonumber(args.match)) --[[@as integer]])
   end,

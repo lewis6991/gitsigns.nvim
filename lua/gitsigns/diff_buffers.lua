@@ -1,3 +1,4 @@
+local api = vim.api
 local async = require('gitsigns.async')
 local cache = require('gitsigns.cache').cache
 local manager = require('gitsigns.manager')
@@ -5,24 +6,21 @@ local message = require('gitsigns.message')
 local Sources = require('gitsigns.diff_sources')
 local Status = require('gitsigns.status')
 local util = require('gitsigns.util')
-
-local api = vim.api
+local M = {}
+local pending_reads = {} --- @type table<string, Gitsigns.async.Event>
 
 --- @class Gitsigns.DiffBufferRef
 --- @field refs integer
 --- @field bufhidden ''|'hide'|'unload'|'delete'|'wipe'
 --- @field loaded boolean
 --- @field created boolean
-
--- Panels and standalone unified views can retain the same comparison buffer.
-local refs = {} --- @type table<integer, Gitsigns.DiffBufferRef>
-local M = {}
-local pending_reads = {} --- @type table<string, Gitsigns.async.Event>
+--- @type table<integer, Gitsigns.DiffBufferRef>
+local refs = {}
 
 --- Dispose of a newly created buffer from an abandoned read.
 --- @param buf integer?
 --- @param created boolean?
-function M.discard(buf, created)
+local function discard(buf, created)
   if
     buf
     and created
@@ -38,7 +36,7 @@ end
 --- @param buf integer
 --- @param created? boolean
 --- @param loaded? boolean
-function M.retain(buf, created, loaded)
+local function retain(buf, created, loaded)
   local ref = refs[buf]
   if not ref then
     ref = {
@@ -56,7 +54,7 @@ end
 --- Restore the original buffer policy once no view retains it.
 --- @param buf integer
 --- @param keep? boolean The buffer is about to be reused by another layout.
-function M.release(buf, keep)
+local function release(buf, keep)
   local ref = refs[buf]
   ref.refs = ref.refs - 1
   if ref.refs > 0 then
@@ -122,26 +120,30 @@ local function bufread(repo, dbufnr, base, relpath, bufnr)
     text = text_format,
     filter = filter,
   }
-  vim.bo[dbufnr].filetype = vim.filetype.match({ buf = dbufnr })
+  Sources.set_filetype(dbufnr)
   Status.update(dbufnr, { head = base })
 
   -- TODO(lewis6991): make this blocking
   require('gitsigns.attach').attach({
     bufnr = dbufnr,
     trigger = 'BufReadCmd',
-    ctx = not bufnr
-        and { file = relpath, base = base, gitdir = repo.gitdir, toplevel = repo.toplevel }
-      or nil,
+    ctx = not bufnr and {
+      file = relpath,
+      base = base,
+      gitdir = repo.gitdir,
+      toplevel = repo.toplevel,
+    } or nil,
   })
 end
 
 --- @async
---- @param bufnr integer
+--- @param bufnr integer?
 --- @param dbufnr integer
 local function bufwrite(bufnr, dbufnr)
   -- The source can be a historical buffer that was wiped when the index opened.
   if
-    not cache[bufnr]
+    not bufnr
+    or not cache[bufnr]
     or (cache[dbufnr] and cache[bufnr].git_obj.relpath ~= cache[dbufnr].git_obj.relpath)
   then
     bufnr = dbufnr
@@ -181,12 +183,11 @@ end
 --- @param repo Gitsigns.Repo
 --- @param base string?
 --- @param relpath string
---- @param bufnr integer? Source buffer, required for editable index revisions.
---- @return string? bufname Buffer name
+--- @param bufnr integer? Source buffer for the encoding and comparison cache.
 --- @return integer? bufnr Buffer number
 --- @return boolean? created Whether a new buffer was created.
 --- @return boolean? loaded Whether the buffer was already loaded.
-function M.create_revision_buf(repo, base, relpath, bufnr)
+local function revision_buffer(repo, base, relpath, bufnr)
   base = util.norm_base(base or (bufnr and assert(cache[bufnr]).git_obj.revision))
 
   local bufname = ('gitsigns://%s//%s:%s'):format(repo.gitdir, base or ':0', relpath)
@@ -200,7 +201,7 @@ function M.create_revision_buf(repo, base, relpath, bufnr)
   local dbuf = find_buffer(bufname)
   local loaded = dbuf ~= nil and api.nvim_buf_is_loaded(dbuf)
   if dbuf and (loaded or vim.bo[dbuf].buftype == 'acwrite') then
-    return bufname, dbuf, false, loaded
+    return dbuf, false, loaded
   end
 
   local created = not dbuf
@@ -213,6 +214,7 @@ function M.create_revision_buf(repo, base, relpath, bufnr)
       vim.bo[dbuf].bufhidden = 'wipe'
       api.nvim_buf_set_name(dbuf, bufname)
     end
+
     bufread(repo, dbuf, base, relpath, bufnr)
   end)
   if not ok then
@@ -230,7 +232,7 @@ function M.create_revision_buf(repo, base, relpath, bufnr)
     -- A failed reload must not delete a buffer that already belonged to the user.
     if api.nvim_buf_is_valid(dbuf) then
       if created then
-        M.discard(dbuf, true)
+        discard(dbuf, true)
       else
         vim.bo[dbuf].modifiable = false
       end
@@ -243,7 +245,6 @@ function M.create_revision_buf(repo, base, relpath, bufnr)
 
   -- Index buffers write back to Git; historical revisions remain read-only.
   if not util.norm_base(base) then
-    assert(bufnr, 'Index revisions need a source buffer')
     vim.bo[dbuf].buftype = 'acwrite'
 
     api.nvim_create_autocmd('BufReadCmd', {
@@ -266,7 +267,7 @@ function M.create_revision_buf(repo, base, relpath, bufnr)
     vim.bo[dbuf].modifiable = false
   end
 
-  return bufname, dbuf, created, false
+  return dbuf, created, false
 end
 
 --- Open an immutable index snapshot for the diff panel.
@@ -277,7 +278,7 @@ end
 --- @return integer? buf
 --- @return boolean? created
 --- @return boolean? loaded
-function M.create_snapshot_buf(repo, oid, relpath)
+local function blob_buffer(repo, oid, relpath)
   local name = ('gitsigns-blob://%s//%s:%s'):format(repo.gitdir, oid, relpath)
   local buf = find_buffer(name)
   if buf and api.nvim_buf_is_loaded(buf) then
@@ -306,7 +307,7 @@ function M.create_snapshot_buf(repo, oid, relpath)
   local bo = vim.bo[buf]
   bo.modifiable = false
   if not ok then
-    M.discard(buf, created)
+    discard(buf, created)
     message.error(read_err --[[@as string]])
     return
   end
@@ -316,9 +317,61 @@ function M.create_snapshot_buf(repo, oid, relpath)
     bo.bufhidden = 'wipe'
     api.nvim_buf_set_name(buf, name)
   end
-  bo.filetype = vim.filetype.match({ buf = buf })
+  Sources.set_filetype(buf)
   Status.update(buf, { head = oid })
   return buf, created, false
+end
+
+--- One owner's reference. Releasing it twice is harmless.
+--- @class Gitsigns.BufferHandle
+--- @field buf integer
+--- @field loaded boolean
+--- @field release fun(self: Gitsigns.BufferHandle, keep?: boolean)
+
+--- @param buf integer
+--- @param created? boolean
+--- @param loaded? boolean
+--- @return Gitsigns.BufferHandle
+function M.hold(buf, created, loaded)
+  retain(buf, created, loaded)
+  local released = false
+  return {
+    buf = buf,
+    loaded = loaded or false,
+    release = function(_, keep)
+      if not released then
+        released = true
+        release(buf, keep)
+      end
+    end,
+  }
+end
+
+--- Open a named Git revision. Index revisions remain editable.
+--- @async
+--- @param repo Gitsigns.Repo
+--- @param base string?
+--- @param path string
+--- @param source_buf? integer Encoding/cache source for diffthis and show.
+--- @return Gitsigns.BufferHandle?
+function M.revision(repo, base, path, source_buf)
+  local buf, created, loaded = revision_buffer(repo, base, path, source_buf)
+  if buf then
+    return M.hold(buf, created, loaded)
+  end
+end
+
+--- Open an immutable Git blob for a preview.
+--- @async
+--- @param repo Gitsigns.Repo
+--- @param oid string
+--- @param path string
+--- @return Gitsigns.BufferHandle?
+function M.blob(repo, oid, path)
+  local buf, created, loaded = blob_buffer(repo, oid, path)
+  if buf then
+    return M.hold(buf, created, loaded)
+  end
 end
 
 return M
