@@ -105,26 +105,6 @@ local function resize_panel(win, header_lines, dirs)
   })
 end
 
---- Compare each tree level separately: directories first, then names.
---- @param a Gitsigns.DiffEntry
---- @param b Gitsigns.DiffEntry
---- @return boolean
-local function compare_entries(a, b)
-  local ap = vim.split(a.path, '/', { plain = true })
-  local bp = vim.split(b.path, '/', { plain = true })
-
-  for i = 1, math.min(#ap, #bp) do
-    if (i < #ap) ~= (i < #bp) then
-      return i < #ap
-    end
-    if ap[i] ~= bp[i] then
-      return ap[i] < bp[i]
-    end
-  end
-
-  return a.path < b.path
-end
-
 --- @param path string
 --- @param section? Gitsigns.DiffSectionKind
 --- @return string
@@ -220,7 +200,7 @@ DiffPanel.__index = DiffPanel
 --- @param entry Gitsigns.DiffEntry
 --- @return string
 local function target_mode(entry)
-  return entry.worktree_mode or entry.mode
+  return entry.worktree_mode or entry.after.mode
 end
 
 --- @param mode string
@@ -243,9 +223,9 @@ function DiffPanel:file_buffer(entry, side, section)
   local repo = self.repo
   local is_base = side == 'base'
   local from_index = is_base and section == 'unstaged'
-  local revision = from_index and entry.old_oid or self[side]
-  local mode = is_base and entry.old_mode or target_mode(entry)
-  local path = is_base and (entry.oldpath or entry.path) or entry.path
+  local revision = from_index and entry.before.oid or self[side]
+  local mode = is_base and entry.before.mode or target_mode(entry)
+  local path = is_base and entry.before.path or entry.path
   local file = repo.toplevel .. '/' .. path
   local worktree = not is_base and not revision
   local symlink = worktree and mode == FileMode.symlink
@@ -262,7 +242,7 @@ function DiffPanel:file_buffer(entry, side, section)
     end
 
     if from_index then
-      return DiffBuffers.create_snapshot_buf(repo, entry.old_oid, path)
+      return DiffBuffers.create_snapshot_buf(repo, entry.before.oid, path)
     end
 
     local _, bufnr, created, loaded = DiffBuffers.create_revision_buf(repo, assert(revision), path)
@@ -282,8 +262,8 @@ function DiffPanel:file_buffer(entry, side, section)
   -- each side as a "Subproject commit <oid>" line so Neovim's file diff shows
   -- which commit the submodule moved from and to.
   if mode == FileMode.gitlink then
-    local oid = is_base and entry.old_oid
-      or (entry.mode == FileMode.gitlink and entry.oid or '(unknown)')
+    local oid = is_base and entry.before.oid
+      or (entry.after.mode == FileMode.gitlink and entry.after.oid or '(unknown)')
     if worktree then
       local subrepo = Repo.get(file)
       if subrepo then
@@ -362,8 +342,8 @@ function DiffPanel:append_section(section, lines, folds, staged)
   if staged then
     entries = vim.list_slice(entries)
     entries[#entries + 1] = staged
+    table.sort(entries, git_diff.compare_entries)
   end
-  table.sort(entries, compare_entries)
 
   for _, entry in ipairs(entries) do
     local just_staged = entry == staged
@@ -805,11 +785,11 @@ end
 --- @return boolean
 local function file_versions_changed(prev, current)
   local mode = target_mode(current)
-  return prev.old_oid ~= current.old_oid
-    or prev.old_mode ~= current.old_mode
+  return prev.before.oid ~= current.before.oid
+    or prev.before.mode ~= current.before.mode
     or target_mode(prev) ~= mode
-    or prev.oldpath ~= current.oldpath
-    or (mode == FileMode.gitlink and prev.oid ~= current.oid)
+    or prev.before.path ~= current.before.path
+    or (mode == FileMode.gitlink and prev.after.oid ~= current.after.oid)
 end
 
 --- Check whether the preview we opened is still active in its panes.
@@ -853,7 +833,7 @@ function DiffPanel:index_path(node)
   if
     self.diff == 'split'
     and node.section == 'unstaged'
-    and has_blob(entry.old_mode)
+    and has_blob(entry.before.mode)
     and has_blob(mode)
     and mode ~= FileMode.symlink
   then
@@ -871,7 +851,7 @@ function DiffPanel:find_index_preview_buf(oid, path)
     preview
     and preview.index_path == path
     and preview.node
-    and file_entry(preview.node).old_oid == oid
+    and file_entry(preview.node).before.oid == oid
     and preview.base_buf
     and api.nvim_buf_is_loaded(preview.base_buf)
   then
@@ -900,14 +880,14 @@ function DiffPanel:refresh_file(preview, current)
     or preview.index_path ~= path
     or not buf
     or prev.key ~= current.key
-    or old_entry.old_mode ~= entry.old_mode
+    or old_entry.before.mode ~= entry.before.mode
     or target_mode(old_entry) ~= target_mode(entry)
   then
     self:open_file('diff', current, true, true)
     return
   end
 
-  local blob = diffthis.read_index_blob(self.repo, entry.old_oid, path)
+  local blob = diffthis.read_index_blob(self.repo, entry.before.oid, path)
   if not blob or self:active_preview() ~= preview then
     return
   end
@@ -992,15 +972,15 @@ end
 --- @async
 function DiffPanel:refresh()
   self.pending_refresh = nil
-  local base, target, sections, commit =
-    git_diff(self.repo, self.revision, self.paths, self.cwd, self.show_commit)
+  local comparison = git_diff.read(self.repo, self.revision, self.paths, self.cwd, self.show_commit)
   if not api.nvim_win_is_valid(self.panel_win) then
     return
   end
 
   local preview = self:active_preview()
   local prev = preview and preview.node
-  self.base, self.target, self.sections, self.commit = base, target, sections, commit
+  self.base, self.target = comparison.base, comparison.target
+  self.sections, self.commit = comparison.sections, comparison.commit
   local current = self:redraw(prev)
 
   if not preview or not prev or self:active_preview() ~= preview then
@@ -1018,7 +998,7 @@ function DiffPanel:refresh()
   local prev_section = prev.section
   local entry = file_entry(current)
   if
-    (prev_section ~= 'unstaged' and preview.base ~= base)
+    (prev_section ~= 'unstaged' and preview.base ~= comparison.base)
     or prev_section ~= current.section
     or file_versions_changed(file_entry(prev), entry)
   then
@@ -1131,11 +1111,11 @@ function DiffPanel:open_file(how, node, keep_focus, refresh)
   local read_base = compare and (show_diff or jump)
   if buf and read_base then
     if index_path then
-      old_buf = self:find_index_preview_buf(entry.old_oid, index_path)
+      old_buf = self:find_index_preview_buf(entry.before.oid, index_path)
       if old_buf then
         old_loaded = true
       else
-        local blob = diffthis.read_index_blob(self.repo, entry.old_oid, index_path)
+        local blob = diffthis.read_index_blob(self.repo, entry.before.oid, index_path)
         if blob and api.nvim_buf_is_valid(buf) and self:can_open_file(refresh) then
           old_buf, old_created = diffthis.create_index_preview(blob), true
         end
@@ -1565,19 +1545,19 @@ return function(revision, paths, show_commit, opts)
   end
 
   -- Read the comparison before creating any review windows.
-  local ok, base, target, sections, commit =
-    pcall(git_diff, repo, revision, paths, cwd, show_commit)
+  local ok, comparison = pcall(git_diff.read, repo, revision, paths, cwd, show_commit)
 
   if not ok or api.nvim_get_current_win() ~= source_win then
     stop_watching()
     repo:unref()
     if not ok then
-      message.error(base or 'Unable to read revision')
+      message.error('%s', tostring(comparison or 'Unable to read revision'))
     end
     return
   end
 
-  if target then
+  --- @cast comparison Gitsigns.DiffComparison
+  if comparison.target then
     stop_watching()
   end
 
@@ -1618,10 +1598,10 @@ return function(revision, paths, show_commit, opts)
     show_commit = show_commit,
     diff = diff,
 
-    base = base,
-    target = target,
-    sections = sections,
-    commit = commit,
+    base = comparison.base,
+    target = comparison.target,
+    sections = comparison.sections,
+    commit = comparison.commit,
 
     -- Tree lookups are rebuilt together during rendering.
     files = {},

@@ -181,16 +181,17 @@ end
 --- @param read_number integer
 local function pause_diff_read(read_number)
   exec_lua(function(pause_at)
-    local read, calls = require('gitsigns.git.diff'), 0
-    package.loaded['gitsigns.git.diff'] = function(repo, ...)
-      local base, target, sections, commit = read(repo, ...)
+    local git_diff = require('gitsigns.git.diff')
+    local read, calls = git_diff.read, 0
+    git_diff.read = function(repo, ...)
+      local comparison = read(repo, ...)
       calls = calls + 1
       if calls == pause_at then
         require('gitsigns.async').await(1, function(resume)
           _G.paused_diff_read = { repo = repo, resume = resume }
         end)
       end
-      return base, target, sections, commit
+      return comparison
     end
   end, read_number)
 end
