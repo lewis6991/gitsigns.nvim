@@ -1030,6 +1030,8 @@ describe('actions', function()
         expectf(function()
           eq({ 'one', 'two', 'three' }, api.nvim_buf_get_lines(0, 0, -1, false))
         end)
+        check({ status = { head = 'main', added = 0, changed = 0, removed = 0 } })
+
         set_lines(1, 2, { 'TWO' })
         check({ status = { head = 'main', added = 0, changed = 1, removed = 0 } })
         stage_hunk()
