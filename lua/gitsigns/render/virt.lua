@@ -3,6 +3,27 @@ local Inspect = require('gitsigns.inspect')
 
 local M = {}
 
+--- @param added integer?
+--- @param removed integer?
+--- @param binary? boolean
+--- @return Gitsigns.VirtTextChunk[]
+function M.diffstat(added, removed, binary)
+  local stats = {} --- @type Gitsigns.VirtTextChunk[]
+  if added and added > 0 then
+    stats[1] = { '+' .. added, 'GitSignsAdd' }
+  end
+
+  if removed and removed > 0 then
+    stats[#stats + 1] = { (#stats > 0 and ' -' or '-') .. removed, 'GitSignsDelete' }
+  end
+
+  if not added or binary then
+    stats[#stats + 1] = { (#stats > 0 and ' ' or '') .. 'Bin', 'Comment' }
+  end
+
+  return stats
+end
+
 --- @class Gitsigns.RenderLayer
 --- @field start_col integer
 --- @field end_col integer

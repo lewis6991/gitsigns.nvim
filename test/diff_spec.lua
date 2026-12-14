@@ -67,6 +67,24 @@ local function git_output(...)
   return helpers.fn.systemlist(vim.list_extend({ 'git', '-C', helpers.scratch }, { ... }))
 end
 
+--- Pause one blob read until the test resumes it.
+--- @param object string
+local function pause_blob_read(object)
+  exec_lua(function(oid)
+    local Repo = require('gitsigns.git.repo')
+    local read = Repo.get_file_text
+    Repo.get_file_text = function(self, blob, path, encoding)
+      if blob == oid then
+        Repo.get_file_text = read
+        require('gitsigns.async').await(1, function(resume)
+          _G.resume_read = resume
+        end)
+      end
+      return read(self, blob, path, encoding)
+    end
+  end, git_output('rev-parse', object)[1])
+end
+
 --- @return table
 local function diff_state()
   return exec_lua(function()
@@ -1459,6 +1477,35 @@ describe('diff panel', function()
       end)
     end)
   end
+
+  it('keeps the staging target when file navigation arrives during a preview read', function()
+    local paths = { 'a.txt', 'dummy.txt', 'z.txt' }
+    for _, name in ipairs(paths) do
+      helpers.write_to_file(helpers.scratch .. '/' .. name, { 'original ' .. name })
+    end
+    git('add', '.')
+    git('commit', '-m', 'Add files')
+    for _, name in ipairs(paths) do
+      helpers.write_to_file(helpers.scratch .. '/' .. name, { 'changed ' .. name })
+    end
+
+    open_diff()
+    expect_diff({ 'original a.txt' }, { 'changed a.txt' })
+
+    pause_blob_read(':0:z.txt')
+    select_file('z.txt', '<S-CR>')
+    helpers.expectf(function()
+      eq(true, exec_lua('return _G.resume_read ~= nil'))
+    end)
+    helpers.feed(']f')
+    exec_lua('_G.resume_read()')
+    expect_diff({ 'original z.txt' }, { 'changed z.txt' })
+
+    helpers.feed('s')
+    helpers.expectf(function()
+      eq({ 'z.txt' }, git_output('diff', '--cached', '--name-only'))
+    end)
+  end)
 
   it('keeps a staged file selected without counting it in unstaged directories', function()
     local screen = require('nvim-test.screen').new(96, 18)
