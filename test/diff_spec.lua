@@ -1359,7 +1359,10 @@ describe('diff panel', function()
       -- Updates from another tab must refresh the panel without taking focus.
       api.nvim_set_current_win(source_win)
       api.nvim_command('Gitsigns stage_buffer')
-      expect_review({ 'Unstaged', ' ? z.txt', '', 'Staged', ' M dummy.txt' }, source_win)
+      expect_review(
+        { 'Unstaged', ' ✓ dummy.txt', ' ? z.txt', '', 'Staged', ' M dummy.txt' },
+        source_win
+      )
       if index_buf then
         helpers.expectf(function()
           local head_buf = api.nvim_win_get_buf(assert(left))
@@ -1382,6 +1385,304 @@ describe('diff panel', function()
       api.nvim_command('Gitsigns reset_buffer_index')
       expect_review({ 'Unstaged', ' M dummy.txt', ' ? z.txt' }, source_win)
     end)
+  end
+
+  for _, case in ipairs({
+    { diff = 'split', key = ']f', target = 'y.txt' },
+    { diff = 'unified', key = '[f', target = 'a.txt' },
+    { diff = 'none', key = '2]f', target = 'z.txt', queued = true },
+  }) do
+    it('continues in Unstaged after staging the final hunk: diff=' .. case.diff, function()
+      local paths = { 'a.txt', 'dummy.txt', 'y.txt', 'z.txt' }
+      for _, name in ipairs(paths) do
+        helpers.write_to_file(helpers.scratch .. '/' .. name, { 'one', 'two', 'three' })
+      end
+      git('add', '.')
+      git('commit', '-m', 'Add files')
+      for _, name in ipairs(paths) do
+        helpers.write_to_file(helpers.scratch .. '/' .. name, { 'one', 'changed', 'three' })
+      end
+
+      if case.queued then
+        pause_diff_read(2)
+      end
+      open_diff(nil, nil, { diff = case.diff })
+      local panel = api.nvim_get_current_buf()
+
+      --- @param name string
+      local function open_file(name)
+        select_file(name)
+        helpers.expectf(function()
+          eq(name, helpers.fn.expand('%:t'))
+          if case.diff == 'unified' then
+            eq({ 'two' }, unified_removed())
+          end
+        end)
+      end
+
+      -- Save a cursor away from the first hunk in the destination buffer.
+      open_file(case.target)
+      api.nvim_win_set_cursor(0, { 3, 1 })
+      open_file('dummy.txt')
+      helpers.wait_for_attach()
+      local right = api.nvim_get_current_win()
+
+      -- Hold a refresh that still sees the file as unstaged.
+      if case.queued then
+        api.nvim_command('write')
+        wait_for_diff_read()
+      end
+      api.nvim_win_set_cursor(right, { 2, 1 })
+      helpers.stage_hunk()
+      eq({ 2, 1 }, api.nvim_win_get_cursor(right))
+
+      if case.queued then
+        helpers.feed(case.key)
+        resume_diff_read()
+      else
+        helpers.expectf(function()
+          eq(' ✓ dummy.txt', panel_rows(panel)[3])
+          eq({ 2, 1 }, api.nvim_win_get_cursor(right))
+        end)
+        helpers.feed(case.key)
+      end
+
+      helpers.expectf(function()
+        eq(
+          { 'Unstaged', ' M a.txt', ' M y.txt', ' M z.txt', '', 'Staged', ' M dummy.txt' },
+          panel_rows(panel)
+        )
+        eq(case.target, helpers.fn.expand('%:t'))
+        eq({ 2, 0 }, api.nvim_win_get_cursor(right))
+        eq(right, api.nvim_get_current_win())
+      end)
+    end)
+  end
+
+  it('keeps a staged file selected without counting it in unstaged directories', function()
+    local screen = require('nvim-test.screen').new(96, 18)
+    screen:attach()
+    -- Use distinct foregrounds to catch a dim highlight hiding the selection.
+    api.nvim_set_hl(0, 'GitSignsDiffStaged', { fg = 0x888888 })
+    api.nvim_set_hl(0, 'QuickFixLine', { fg = 0x00ff00 })
+    screen:set_default_attr_ids({
+      [1] = { foreground = 0x888888 },
+      [2] = { foreground = 0x00ff00 },
+    })
+
+    helpers.write_to_file(helpers.scratch .. '/src/nested/a.txt', { 'first' })
+    helpers.write_to_file(helpers.scratch .. '/src/b.txt', { 'second' })
+    open_diff()
+    local panel = api.nvim_get_current_buf()
+    local initial = panel_rows(panel)
+
+    -- The last file in nested/ is staged. Its row still shows the open comparison.
+    select_file('a.txt', 's')
+    helpers.expectf(function()
+      eq('     ✓ a.txt', panel_rows(panel)[4])
+      eq({ 'staged', '+1', '+1' }, diffstat(panel))
+    end)
+    select_line('^ src/$', '0')
+    screen:expect({ any = '{1:✓ }{2:a%.txt} +{1:staged}' })
+    screen:detach()
+
+    -- The temporary row acts on the real Staged file and survives a second stage.
+    select_file('a.txt', 'u', 'Unstaged')
+    helpers.expectf(function()
+      eq(initial, panel_rows(panel))
+    end)
+    select_file('a.txt', 's')
+    helpers.expectf(function()
+      eq('     ✓ a.txt', panel_rows(panel)[4])
+    end)
+
+    select_line('^ src/$', nil, 'Unstaged')
+    local label = helpers.fn.foldtextresult(3)
+    eq('(1)', label:match('%(%d+%)'))
+    eq('+1', label:match('%+%d+'))
+
+    -- Opening the next file drops the now empty Unstaged directory.
+    helpers.feed(']f')
+    helpers.expectf(function()
+      eq('   ? b.txt', api.nvim_get_current_line())
+      eq(
+        { 'Unstaged', ' src/', '   ? b.txt', '', 'Staged', ' src/', '   nested/', '     A a.txt' },
+        panel_rows(panel)
+      )
+    end)
+  end)
+
+  for _, key in ipairs({ 's', '<CR>' }) do
+    it('applies ' .. key .. ' to the next file during a write refresh', function()
+      helpers.write_to_file(helpers.test_file, { 'changed' })
+      helpers.write_to_file(helpers.scratch .. '/z.txt', { 'next file' })
+      pause_diff_read(2)
+      open_diff(nil, nil, { diff = 'none' })
+      local panel = api.nvim_get_current_win()
+      select_file('dummy.txt')
+      helpers.expectf(function()
+        eq('dummy.txt', helpers.fn.expand('%:t'))
+      end)
+
+      api.nvim_command('write')
+      wait_for_diff_read()
+      api.nvim_set_current_win(panel)
+      helpers.feed(']f' .. key)
+      resume_diff_read()
+
+      helpers.expectf(function()
+        if key == 's' then
+          eq({ 'z.txt' }, git_output('diff', '--cached', '--name-only'))
+        else
+          eq('z.txt', helpers.fn.expand('%:t'))
+        end
+      end)
+    end)
+  end
+
+  it('keeps the cursor on the staged file after replacing the preview', function()
+    helpers.write_to_file(helpers.test_file, { 'changed' })
+    helpers.write_to_file(helpers.scratch .. '/z.txt', { 'next file' })
+    open_diff(nil, nil, { diff = 'none' })
+    local panel = api.nvim_get_current_buf()
+    local panel_win = api.nvim_get_current_win()
+    select_file('dummy.txt', 's')
+    helpers.expectf(function()
+      eq(true, vim.tbl_contains(panel_rows(panel), 'Staged'))
+    end)
+
+    api.nvim_command('wincmd l')
+    api.nvim_command('edit y.txt')
+    api.nvim_set_current_line('new file')
+    api.nvim_command('write')
+    helpers.expectf(function()
+      eq({ 'Unstaged', ' ? y.txt', ' ? z.txt', '', 'Staged', ' M dummy.txt' }, panel_rows(panel))
+      local lnum = api.nvim_win_get_cursor(panel_win)[1]
+      eq(' M dummy.txt', api.nvim_buf_get_lines(panel, lnum - 1, lnum, false)[1])
+    end)
+  end)
+
+  it('keeps a queued next-file destination when staging removes the displayed row', function()
+    helpers.write_to_file(helpers.test_file, { 'staged' })
+    git('add', 'dummy.txt')
+    helpers.write_to_file(helpers.test_file, { 'original' })
+    helpers.write_to_file(helpers.scratch .. '/a.txt', { 'earlier' })
+    helpers.write_to_file(helpers.scratch .. '/z.txt', { 'later' })
+
+    pause_diff_read(2)
+    open_diff(nil, nil, { diff = 'none' })
+    local panel = api.nvim_get_current_buf()
+    select_file('dummy.txt', nil, 'Unstaged')
+    helpers.expectf(function()
+      eq('dummy.txt', helpers.fn.expand('%:t'))
+    end)
+    helpers.wait_for_attach()
+
+    -- Staging the working change cancels the staged change for dummy.txt.
+    helpers.stage_hunk()
+    wait_for_diff_read()
+    helpers.feed(']f')
+    resume_diff_read()
+
+    helpers.expectf(function()
+      eq({ 'Unstaged', ' ? a.txt', ' ? z.txt' }, panel_rows(panel))
+      eq('z.txt', helpers.fn.expand('%:t'))
+    end)
+  end)
+
+  it('does not apply a queued toggle to the newly staged file', function()
+    helpers.write_to_file(helpers.test_file, { 'changed' })
+    helpers.write_to_file(helpers.scratch .. '/z.txt', { 'next file' })
+    pause_diff_read(2)
+    open_diff()
+    local panel = api.nvim_get_current_buf()
+
+    -- Both commands target the Unstaged row while it still shows M.
+    select_file('dummy.txt', 's')
+    wait_for_diff_read()
+    select_file('dummy.txt', '<Space>')
+    helpers.feed(']f')
+    resume_diff_read()
+
+    helpers.expectf(function()
+      eq(' ? z.txt', api.nvim_get_current_line())
+      eq({ 'Unstaged', ' ? z.txt', '', 'Staged', ' M dummy.txt' }, panel_rows(panel))
+      eq({ 'dummy.txt' }, git_output('diff', '--cached', '--name-only'))
+    end)
+  end)
+
+  it('keeps a queued stage when next-file has no destination', function()
+    helpers.write_to_file(helpers.scratch .. '/z.txt', { 'untracked' })
+
+    pause_diff_read(2)
+    open_diff(nil, nil, { diff = 'none' })
+    local panel = api.nvim_get_current_buf()
+    select_file('z.txt')
+    helpers.expectf(function()
+      eq('z.txt', helpers.fn.expand('%:t'))
+    end)
+
+    api.nvim_command('write')
+    wait_for_diff_read()
+    select_file('z.txt', 's')
+    helpers.feed(']f')
+    resume_diff_read()
+
+    helpers.expectf(function()
+      eq({ 'Unstaged', ' ✓ z.txt', '', 'Staged', ' A z.txt' }, panel_rows(panel))
+      eq({ 'z.txt' }, git_output('diff', '--cached', '--name-only'))
+    end)
+
+    -- The real Staged row is now the next entry in the tree.
+    helpers.feed(']f')
+    helpers.expectf(function()
+      eq({ 'Staged', ' A z.txt' }, panel_rows(panel))
+      eq(' A z.txt', api.nvim_get_current_line())
+    end)
+  end)
+
+  for _, case in ipairs({
+    { first = '<S-CR>', destination = 'b.txt' },
+    { first = ']f', destination = 'z.txt' },
+  }) do
+    it(
+      'opens the last requested file when ' .. case.first .. ' comes first during a refresh',
+      function()
+        for _, name in ipairs({ 'a.txt', 'b.txt', 'z.txt' }) do
+          helpers.write_to_file(helpers.scratch .. '/' .. name, { name })
+        end
+
+        pause_diff_read(2)
+        open_diff(nil, nil, { diff = 'none' })
+        local panel = api.nvim_get_current_win()
+        local right = helpers.fn.win_getid(helpers.fn.winnr('l'))
+        eq({ 'a.txt' }, api.nvim_buf_get_lines(api.nvim_win_get_buf(right), 0, -1, false))
+
+        api.nvim_set_current_win(right)
+        api.nvim_command('write')
+        wait_for_diff_read()
+        api.nvim_set_current_win(panel)
+
+        -- ]f requests b.txt from the open preview of a.txt.
+        if case.first == '<S-CR>' then
+          select_file('z.txt', '<S-CR>')
+          helpers.feed(']f')
+        else
+          helpers.feed(']f')
+          select_file('z.txt', '<S-CR>')
+        end
+        resume_diff_read()
+
+        helpers.expectf(function()
+          eq(panel, api.nvim_get_current_win())
+          eq(' ? ' .. case.destination, api.nvim_get_current_line())
+          eq(
+            { case.destination },
+            api.nvim_buf_get_lines(api.nvim_win_get_buf(right), 0, -1, false)
+          )
+        end)
+      end
+    )
   end
 
   it('keeps open diff folds when staging other hunks in the same file', function()
@@ -1616,7 +1917,10 @@ describe('diff panel', function()
     select_file('z.txt', '$')
     resume_diff_read()
     helpers.expectf(function()
-      eq({ 'Unstaged', ' ? z.txt', '', 'Staged', ' A a.txt', ' M dummy.txt' }, panel_rows(panel))
+      eq(
+        { 'Unstaged', ' ✓ dummy.txt', ' ? z.txt', '', 'Staged', ' A a.txt', ' M dummy.txt' },
+        panel_rows(panel)
+      )
       eq({ 'a.txt', 'dummy.txt' }, git_output('diff', '--cached', '--name-only'))
       eq(panel_win, api.nvim_get_current_win())
       eq(' ? z.txt', api.nvim_get_current_line())

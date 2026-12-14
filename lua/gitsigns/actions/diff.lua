@@ -46,12 +46,13 @@ local function diffstat(added, removed, binary)
 end
 
 --- @class Gitsigns.DiffNode
---- @field key string Section and path, or just the path for revision diffs.
+--- @field key string Tree position by section and path, or just the path for revision diffs.
 --- @field lnum integer
---- @field section Gitsigns.DiffSection
---- @field first integer First entry in the section.
---- @field last integer Last entry; equal to first for a file.
+--- @field section? Gitsigns.DiffSectionKind Git comparison used for previews and staging.
+--- @field entries Gitsigns.DiffEntry[] The file itself or a directory's listed descendants.
 --- @field directory? boolean
+--- @field just_staged? boolean Keep the displayed file's place in Unstaged.
+--- @field name_col? integer Byte offset of the filename.
 --- @field file_index? integer Position in file navigation order.
 
 --- @class Gitsigns.DiffDirectory : Gitsigns.DiffNode
@@ -64,7 +65,7 @@ end
 --- @return Gitsigns.DiffEntry
 local function file_entry(node)
   assert(not node.directory, 'Expected a file row')
-  return assert(node.section.entries[node.first])
+  return assert(node.entries[1])
 end
 
 --- Fit closed directories and the header separator to the panel width.
@@ -77,7 +78,7 @@ local function resize_panel(win, header_lines, dirs)
   -- Reserve space for counts and stats before clipping each closed directory label.
   local folds = {} --- @type table<string, Gitsigns.VirtTextChunk[]>
   for _, dir in pairs(dirs) do
-    local count = ('(%d)'):format(dir.last - dir.first + 1)
+    local count = ('(%d)'):format(#dir.entries)
     local stats = diffstat(dir.added, dir.removed, dir.binary)
     local stats_width = 0
     for _, chunk in ipairs(stats) do
@@ -131,7 +132,12 @@ local function node_key(path, section)
   return section and section .. '/' .. path or path
 end
 
---- @alias Gitsigns.DiffAction 'diff'|'target'|'base'|'stage'|'unstage'|'toggle'|'refresh'
+--- @alias Gitsigns.DiffAction 'diff'|'navigate'|'target'|'base'|'stage'|'unstage'|'toggle'|'refresh'
+
+--- @class (exact) Gitsigns.DiffRequest
+--- @field how Gitsigns.DiffAction
+--- @field keep_focus? boolean
+--- @field node Gitsigns.DiffNode
 
 --- Show panel and diff-buffer mappings in a focused popup.
 --- @param panel integer
@@ -201,12 +207,13 @@ end
 --- @field nodes table<string, Gitsigns.DiffNode> Nodes indexed by section and repository path.
 --- @field header_lines integer
 --- @field dirs table<string, Gitsigns.DiffDirectory>
---- @field current_file integer
+--- @field current_file? Gitsigns.DiffNode File highlighted as open in the diff panes.
 --- @field scratch table<string, integer>
 --- @field retained table<integer, boolean>
 --- @field active_action? Gitsigns.DiffAction|'diff_keep_focus'
 --- @field pending_refresh? boolean
---- @field pending_action? { how: Gitsigns.DiffAction, keep_focus?: boolean, key: string }
+--- @field pending_action? Gitsigns.DiffRequest
+--- @field pending_preview? Gitsigns.DiffRequest Latest file selection or motion during a refresh.
 local DiffPanel = {}
 DiffPanel.__index = DiffPanel
 
@@ -323,15 +330,43 @@ function DiffPanel:file_buffer(entry, side, section)
   return bufnr, created, loaded
 end
 
+--- Keep the displayed row in Unstaged until another comparison opens. Use the
+--- live Staged entry so the preview and file actions follow the index on refresh.
+--- @param sections Gitsigns.DiffSection[]
+--- @param displayed? Gitsigns.DiffNode
+--- @return Gitsigns.DiffEntry?
+local function just_staged_entry(sections, displayed)
+  if not displayed or (displayed.section ~= 'unstaged' and not displayed.just_staged) then
+    return
+  end
+
+  local path = file_entry(displayed).path
+  for _, section in ipairs(sections) do
+    for _, entry in ipairs(section.entries) do
+      if entry.path == path then
+        -- Unstaged comes first. A partial stage still has its own row there.
+        return section.kind == 'staged' and entry or nil
+      end
+    end
+  end
+end
+
 --- Append the file tree for one section to the panel.
 --- @private
 --- @param section Gitsigns.DiffSection
 --- @param lines string[]
 --- @param folds string[]
-function DiffPanel:append_section(section, lines, folds)
-  table.sort(section.entries, compare_entries)
+--- @param staged? Gitsigns.DiffEntry Extra row to show in Unstaged.
+function DiffPanel:append_section(section, lines, folds, staged)
+  local entries = section.entries
+  if staged then
+    entries = vim.list_slice(entries)
+    entries[#entries + 1] = staged
+  end
+  table.sort(entries, compare_entries)
 
-  for i, entry in ipairs(section.entries) do
+  for _, entry in ipairs(entries) do
+    local just_staged = entry == staged
     local parts = vim.split(entry.path, '/', { plain = true })
     local dir = ''
 
@@ -349,9 +384,8 @@ function DiffPanel:append_section(section, lines, folds)
         local node = {
           key = key,
           lnum = #lines,
-          section = section,
-          first = i,
-          last = i,
+          section = section.kind,
+          entries = {},
           directory = true,
           name = lines[#lines],
           added = 0,
@@ -364,13 +398,15 @@ function DiffPanel:append_section(section, lines, folds)
         folds[#lines] = '>' .. depth
       end
 
-      local stats = self.dirs[key]
-
-      -- Directory-first sorting keeps each directory's listed files contiguous.
-      stats.last = i
-      stats.added = stats.added + (entry.added or 0)
-      stats.removed = stats.removed + (entry.removed or 0)
-      stats.binary = stats.binary or not entry.added
+      -- Keep the path visible even if the last file in this directory was
+      -- staged. Only real descendants count towards totals and bulk actions.
+      if not just_staged then
+        local stats = self.dirs[key]
+        stats.entries[#stats.entries + 1] = entry
+        stats.added = stats.added + (entry.added or 0)
+        stats.removed = stats.removed + (entry.removed or 0)
+        stats.binary = stats.binary or not entry.added
+      end
     end
 
     -- Display rename origins in the label, but index the node by its destination.
@@ -379,15 +415,19 @@ function DiffPanel:append_section(section, lines, folds)
       path = fn.strtrans(entry.oldpath) .. ' -> ' .. path
     end
 
-    lines[#lines + 1] = string.rep('  ', #parts - 1) .. ' ' .. entry.status .. ' ' .. path
+    local status = just_staged and '✓' or entry.status
+    local prefix = string.rep('  ', #parts - 1) .. ' ' .. status .. ' '
+    lines[#lines + 1] = prefix .. path
 
+    -- A temporary row stays under its Unstaged key but opens the Staged comparison.
     local key = node_key(entry.path, section.kind)
     local node = {
       key = key,
       lnum = #lines,
-      section = section,
-      first = i,
-      last = i,
+      section = just_staged and 'staged' or section.kind,
+      entries = { entry },
+      just_staged = just_staged,
+      name_col = #prefix,
       file_index = #self.files + 1,
     }
     self.files[#self.files + 1] = node
@@ -399,10 +439,11 @@ end
 
 --- Build panel lines and fold levels, updating the file and directory lookup tables.
 --- @private
+--- @param displayed? Gitsigns.DiffNode
 --- @return string[] lines
 --- @return string[] folds
 --- @return integer[] headings Section heading line numbers.
-function DiffPanel:build_tree()
+function DiffPanel:build_tree(displayed)
   -- Keep the commit metadata outside the file folds.
   local lines = {} --- @type string[]
   if self.commit then
@@ -419,15 +460,17 @@ function DiffPanel:build_tree()
     folds[i] = '0'
   end
 
-  -- Every lookup must refer to the same nodes and sorted entry ranges after a render.
+  -- Every lookup must refer to the same nodes after a render.
   self.dirs = {}
   self.files = {}
   self.rows = {}
   self.nodes = {}
 
   local headings = {} --- @type integer[]
+  local staged = just_staged_entry(self.sections, displayed)
   for _, section in ipairs(self.sections) do
-    if #section.entries > 0 then
+    local extra = section.kind == 'unstaged' and staged or nil
+    if #section.entries > 0 or extra then
       if section.kind then
         if #headings > 0 then
           lines[#lines + 1] = ''
@@ -439,7 +482,7 @@ function DiffPanel:build_tree()
         headings[#headings + 1] = #lines
       end
 
-      self:append_section(section, lines, folds)
+      self:append_section(section, lines, folds, extra)
     end
   end
 
@@ -489,18 +532,29 @@ function DiffPanel:highlight_tree(lines, headings)
     local entry = file_entry(node)
     local col = select(2, entry.path:gsub('/', '')) * 2 + 1
 
-    for j = 1, #entry.status do
-      local hl = HIGHLIGHTS[entry.status:sub(j, j)] or 'GitSignsChange'
-      if node.section.kind == 'staged' or (j == 1 and #entry.status == 2) then
-        hl = hl:gsub('GitSigns', 'GitSignsStaged')
-      end
-      api.nvim_buf_set_extmark(self.buf, ns, lnum - 1, col + j - 1, {
-        end_col = col + j,
-        hl_group = hl,
-        virt_text = j == 1 and diffstat(entry.added, entry.removed) or nil,
+    if node.just_staged then
+      api.nvim_buf_set_extmark(self.buf, ns, lnum - 1, col, {
+        end_col = #assert(lines[lnum]),
+        hl_group = 'GitSignsDiffStaged',
+        priority = 40, -- Let QuickFixLine override the dimmed filename.
+        virt_text = { { 'staged', 'GitSignsDiffStaged' } },
         virt_text_pos = 'right_align',
         hl_mode = 'combine',
       })
+    else
+      for j = 1, #entry.status do
+        local hl = HIGHLIGHTS[entry.status:sub(j, j)] or 'GitSignsChange'
+        if node.section == 'staged' or (j == 1 and #entry.status == 2) then
+          hl = hl:gsub('GitSigns', 'GitSignsStaged')
+        end
+        api.nvim_buf_set_extmark(self.buf, ns, lnum - 1, col + j - 1, {
+          end_col = col + j,
+          hl_group = hl,
+          virt_text = j == 1 and diffstat(entry.added, entry.removed) or nil,
+          virt_text_pos = 'right_align',
+          hl_mode = 'combine',
+        })
+      end
     end
 
     if entry.status:match('^%S $') then -- Fully staged: a clean working-tree column.
@@ -514,7 +568,7 @@ function DiffPanel:highlight_tree(lines, headings)
       local icon, hl = devicons.get_icon(fn.fnamemodify(entry.path, ':t'), nil, { default = true })
       if icon then
         -- Place icons after the status without changing the tree's text or indentation.
-        api.nvim_buf_set_extmark(self.buf, ns, lnum - 1, col + #entry.status + 1, {
+        api.nvim_buf_set_extmark(self.buf, ns, lnum - 1, assert(node.name_col), {
           virt_text = { { icon .. ' ', hl } },
           virt_text_pos = 'inline',
           hl_mode = 'combine',
@@ -545,12 +599,13 @@ end
 
 --- Render the panel and configure its window.
 --- @package
-function DiffPanel:render()
+--- @param displayed? Gitsigns.DiffNode
+function DiffPanel:render(displayed)
   local panel, panel_win = self.buf, self.panel_win
   local initial = vim.bo[panel].filetype ~= 'gitsigns-diff'
 
   -- Replace the text, lookup tables, and decorations as one render.
-  local lines, folds, headings = self:build_tree()
+  local lines, folds, headings = self:build_tree(displayed)
   vim.b[panel].gitsigns_diff_folds = folds
 
   vim.bo[panel].modifiable = true
@@ -608,7 +663,7 @@ end
 --- @private
 --- @async
 --- @param preview Gitsigns.DiffPreview
---- @param jump? boolean Jump to the first hunk for a newly loaded buffer.
+--- @param jump? boolean Jump to the first hunk in a split diff.
 --- @param keep_focus? boolean
 --- @return boolean? shown
 function DiffPanel:show_buffers(preview, jump, keep_focus)
@@ -680,12 +735,7 @@ function DiffPanel:show_buffers(preview, jump, keep_focus)
   self.preview = preview
   local old_base = previous and previous.base_buf
   local old_row = previous and previous.node
-  if
-    old_base
-    and old_base ~= preview.base_buf
-    and old_row
-    and old_row.section.kind == 'unstaged'
-  then
+  if old_base and old_base ~= preview.base_buf and old_row and old_row.section == 'unstaged' then
     -- Release the previous index buffer when switching comparisons.
     self.retained[old_base] = nil
     DiffBuffers.release(old_base)
@@ -714,18 +764,18 @@ function DiffPanel:release()
   end
 end
 
---- Mark the displayed file without moving the panel cursor.
+--- Track and highlight the displayed file without moving the panel cursor.
 --- @private
---- @param node Gitsigns.DiffNode
+--- @param node? Gitsigns.DiffNode
 function DiffPanel:mark_current_file(node)
-  self.current_file = assert(node.file_index)
-  local entry = file_entry(node)
+  self.current_file = node
+  if not node then
+    return
+  end
+
   local lnum = node.lnum
   local line = assert(api.nvim_buf_get_lines(self.buf, lnum - 1, lnum, false)[1])
-
-  -- Skip the indentation, status columns, and their separator.
-  local col = select(2, entry.path:gsub('/', '')) * 2 + #entry.status + 2
-  api.nvim_buf_set_extmark(self.buf, ns_selection, lnum - 1, col, {
+  api.nvim_buf_set_extmark(self.buf, ns_selection, lnum - 1, assert(node.name_col), {
     id = 1, -- Move the panel's single selection mark after a successful open.
     end_col = #line,
     hl_group = 'QuickFixLine',
@@ -739,13 +789,14 @@ end
 --- @return Gitsigns.DiffNode?
 local function find_node(nodes, previous)
   local node = nodes[previous.key]
-  local section = previous.section.kind
-  if node or previous.directory or not section then
+  if node or previous.directory or not previous.section then
     return node
   end
 
+  -- The temporary Unstaged row uses the Staged comparison. When its key
+  -- disappears, either section can still contain the file.
   local entry = file_entry(previous)
-  return nodes[node_key(entry.path, section == 'staged' and 'unstaged' or 'staged')]
+  return nodes[node_key(entry.path, 'unstaged')] or nodes[node_key(entry.path, 'staged')]
 end
 
 --- Compare the file data that determines which buffers the diff displays.
@@ -801,7 +852,7 @@ function DiffPanel:index_path(node)
   local mode = target_mode(entry)
   if
     self.diff == 'split'
-    and node.section.kind == 'unstaged'
+    and node.section == 'unstaged'
     and has_blob(entry.old_mode)
     and has_blob(mode)
     and mode ~= FileMode.symlink
@@ -885,23 +936,13 @@ function DiffPanel:refresh_file(preview, current)
   end
 end
 
---- Reload the tree, restoring the displayed file, selected node, and closed folds.
+--- Rebuild the tree without changing the panel cursor or closed folds.
 --- @private
---- @async
-function DiffPanel:refresh()
-  self.pending_refresh = nil
-  local base, target, sections, commit =
-    git_diff(self.repo, self.revision, self.paths, self.cwd, self.show_commit)
-  if not api.nvim_win_is_valid(self.panel_win) then
-    return
-  end
-
-  local preview = self:active_preview()
-  local prev = preview and preview.node
-
+--- @param prev? Gitsigns.DiffNode Displayed file before the tree was rebuilt.
+--- @return Gitsigns.DiffNode? displayed
+function DiffPanel:redraw(prev)
   -- Update panels in other windows or tabs without taking focus.
-  --- @type Gitsigns.DiffNode?
-  local current = api.nvim_win_call(self.panel_win, function()
+  return api.nvim_win_call(self.panel_win, function()
     local view = fn.winsaveview()
     local node = self.rows[view.lnum]
 
@@ -915,16 +956,12 @@ function DiffPanel:refresh()
       end
     end
 
-    -- Replace the row data together with its rendering.
-    self.base, self.target, self.sections, self.commit = base, target, sections, commit
-    self:render()
+    self:render(prev)
 
-    -- The displayed diff and the panel cursor can refer to different files.
-    self.current_file = 0
+    -- Restore the highlight for the file open in the diff panes. The panel
+    -- cursor can be on another row, so restore it separately below.
     local displayed = prev and find_node(self.nodes, prev)
-    if displayed then
-      self:mark_current_file(displayed)
-    end
+    self:mark_current_file(displayed)
 
     -- Keep the selected path when it survives; otherwise select a nearby file.
     if #self.files > 0 then
@@ -948,6 +985,23 @@ function DiffPanel:refresh()
     fn.winrestview(view)
     return displayed
   end)
+end
+
+--- Reload the tree, restoring the displayed file, selected node, and closed folds.
+--- @private
+--- @async
+function DiffPanel:refresh()
+  self.pending_refresh = nil
+  local base, target, sections, commit =
+    git_diff(self.repo, self.revision, self.paths, self.cwd, self.show_commit)
+  if not api.nvim_win_is_valid(self.panel_win) then
+    return
+  end
+
+  local preview = self:active_preview()
+  local prev = preview and preview.node
+  self.base, self.target, self.sections, self.commit = base, target, sections, commit
+  local current = self:redraw(prev)
 
   if not preview or not prev or self:active_preview() ~= preview then
     return
@@ -961,11 +1015,11 @@ function DiffPanel:refresh()
     return
   end
 
-  local prev_section = prev.section.kind
+  local prev_section = prev.section
   local entry = file_entry(current)
   if
     (prev_section ~= 'unstaged' and preview.base ~= base)
-    or prev_section ~= current.section.kind
+    or prev_section ~= current.section
     or file_versions_changed(file_entry(prev), entry)
   then
     self:refresh_file(preview, current)
@@ -991,8 +1045,7 @@ function DiffPanel:stage_files(how, node)
   end
 
   -- Pass only listed descendants so directory actions respect panel filters.
-  local entries = vim.list_slice(node.section.entries, node.first, node.last)
-  local files = git.stage_files(self.repo, entries, how, node.section.kind)
+  local files = git.stage_files(self.repo, node.entries, how, node.section)
   if not files then
     return
   end
@@ -1034,14 +1087,13 @@ end
 --- Open the selected commit message, file diff, or one side in a new tab.
 --- @private
 --- @async
---- @param how 'diff'|'target'|'base'
+--- @param how 'diff'|'navigate'|'target'|'base'
 --- @param node? Gitsigns.DiffNode
 --- @param keep_focus? boolean
 --- @param refresh? boolean Update an existing comparison without jumping to a hunk.
 function DiffPanel:open_file(how, node, keep_focus, refresh)
-  local compare = how == 'diff'
-  local lnum = api.nvim_win_get_cursor(self.panel_win)[1]
-  if lnum <= 2 and self.commit and compare then
+  local compare = how == 'diff' or how == 'navigate'
+  if how == 'diff' and self.commit and api.nvim_win_get_cursor(self.panel_win)[1] <= 2 then
     local buf, created, loaded = require('gitsigns.actions.show_commit').create_buf(
       self.repo,
       assert(self.target),
@@ -1060,7 +1112,7 @@ function DiffPanel:open_file(how, node, keep_focus, refresh)
   end
 
   local entry = file_entry(node)
-  local section = node.section.kind
+  local section = node.section
 
   -- Read the requested sides before changing windows; either read may yield to the user.
   local show_diff = compare and self.diff ~= 'none'
@@ -1071,8 +1123,12 @@ function DiffPanel:open_file(how, node, keep_focus, refresh)
 
   local index_path = compare and self:index_path(node) or nil
 
-  -- A new single-buffer view still needs the base to locate its first change.
-  local read_base = compare and (show_diff or (not refresh and not loaded))
+  -- After staging the last hunk, resume review at the first change even
+  -- when the next unstaged file has a saved cursor.
+  local current = self.current_file
+  local resume = how == 'navigate' and current and current.just_staged and section == 'unstaged'
+  local jump = not refresh and (not loaded or resume)
+  local read_base = compare and (show_diff or jump)
   if buf and read_base then
     if index_path then
       old_buf = self:find_index_preview_buf(entry.old_oid, index_path)
@@ -1113,7 +1169,7 @@ function DiffPanel:open_file(how, node, keep_focus, refresh)
   end
 
   local first_hunk
-  if not refresh and self.diff ~= 'split' and not loaded and old_buf then
+  if jump and self.diff ~= 'split' and old_buf then
     local buf_lines = require('gitsigns.util').buf_lines
     first_hunk = require('gitsigns.diff')(buf_lines(old_buf), buf_lines(buf), false)[1]
     async.schedule()
@@ -1122,6 +1178,7 @@ function DiffPanel:open_file(how, node, keep_focus, refresh)
     end
   end
 
+  --- @type Gitsigns.DiffPreview
   local preview = {
     right_buf = buf,
     base_buf = old_buf,
@@ -1129,7 +1186,8 @@ function DiffPanel:open_file(how, node, keep_focus, refresh)
     base = self.base,
     index_path = index_path,
   }
-  if not self:show_buffers(preview, not refresh and not loaded, keep_focus) then
+
+  if not self:show_buffers(preview, jump, keep_focus) then
     return
   end
 
@@ -1141,7 +1199,13 @@ function DiffPanel:open_file(how, node, keep_focus, refresh)
     end)
     Unified.reveal(self.right_win)
   end
-  self:mark_current_file(node)
+
+  if current and current.just_staged and current.key ~= node.key then
+    -- Drop the temporary row only after the new comparison has opened.
+    preview.node = self:redraw(node)
+  else
+    self:mark_current_file(node)
+  end
 end
 
 --- Serialize panel actions, retaining the repository until each action finishes.
@@ -1149,27 +1213,32 @@ end
 --- @async
 --- @param how Gitsigns.DiffAction
 --- @param keep_focus? boolean
---- @param key? string Queued selection; skip it if the row disappeared during refresh.
-function DiffPanel:run_action(how, keep_focus, key)
+--- @param selected? Gitsigns.DiffNode Destination of a file motion or queued action.
+function DiffPanel:run_action(how, keep_focus, selected)
   if how == 'refresh' then
     self.pending_refresh = true
   end
   if not api.nvim_win_is_valid(self.panel_win) then
     return
   end
-  local node = self.rows[api.nvim_win_get_cursor(self.panel_win)[1]]
-  if key then
-    node = self.nodes[key]
-  end
+
+  local node = selected or self.rows[api.nvim_win_get_cursor(self.panel_win)[1]]
+  local compare = how == 'diff' or how == 'navigate'
   if self.active_action then
     -- Background refreshes must not swallow a file selection or staging command.
-    if self.active_action == 'refresh' and how ~= 'refresh' and node then
-      self.pending_action = { how = how, keep_focus = keep_focus, key = node.key }
+    if self.active_action ~= 'refresh' or how == 'refresh' or not node then
+      return
+    end
+    local request = { how = how, keep_focus = keep_focus, node = node }
+    if compare then
+      self.pending_preview = request
+    else
+      self.pending_action = request
     end
     return
   end
 
-  self.active_action = how == 'diff' and keep_focus and 'diff_keep_focus' or how
+  self.active_action = compare and keep_focus and 'diff_keep_focus' or how
   local focus_win = api.nvim_get_current_win()
 
   -- Keep the repository alive if the panel is closed while Git is reading a file.
@@ -1177,7 +1246,19 @@ function DiffPanel:run_action(how, keep_focus, key)
   local opened, open_err = pcall(function()
     if how == 'refresh' then
       self:refresh()
-    elseif how == 'stage' or how == 'unstage' or how == 'toggle' then
+      return
+    end
+
+    if selected then
+      -- A temporary row keeps its key but now acts on Staged. Do not let a
+      -- toggle queued on the Unstaged row undo the change that just completed.
+      node = self.nodes[selected.key]
+      if not node or node.section ~= selected.section then
+        return
+      end
+    end
+
+    if how == 'stage' or how == 'unstage' or how == 'toggle' then
       --- @cast how 'stage'|'unstage'|'toggle'
       self:stage_files(how, node)
     else
@@ -1201,35 +1282,44 @@ function DiffPanel:run_action(how, keep_focus, key)
     message.error(open_err)
   end
 
-  -- Coalesce changes received while opening a file or reading the previous refresh.
+  -- Run queued actions and refreshes before opening a preview so it uses
+  -- the comparison left after any staging commands.
   local pending = self.pending_action
   self.pending_action = nil
   if pending then
-    self:run_action(pending.how, pending.keep_focus, pending.key)
+    self:run_action(pending.how, pending.keep_focus, pending.node)
   elseif self.pending_refresh then
     self:run_action('refresh')
+  elseif self.pending_preview then
+    local request = self.pending_preview
+    self.pending_preview = nil
+    self:run_action(request.how, request.keep_focus, request.node)
   end
 end
 
---- Move through this panel's files while keeping focus in the current window.
+--- Move through the visible file order, including a file just staged.
 --- @private
 --- @param count integer Signed file offset, clamped to the first and last entries.
 function DiffPanel:navigate(count)
-  if (self.active_action and self.active_action ~= 'refresh') or #self.files == 0 then
+  local index = self.current_file and assert(self.current_file.file_index) or 0
+  local destination = math.max(1, math.min(#self.files, index + count))
+  local file = self.files[destination]
+  if
+    not file
+    or destination == index
+    or (self.active_action and self.active_action ~= 'refresh')
+  then
     return
   end
 
-  local next_file = math.max(1, math.min(#self.files, self.current_file + count))
-  if next_file == self.current_file then
-    return
-  end
-
+  -- Select the destination now so a following s or <CR> acts on it even
+  -- when a refresh delays opening the preview.
   api.nvim_win_call(self.panel_win, function()
-    api.nvim_win_set_cursor(self.panel_win, { assert(self.files[next_file]).lnum, 0 })
+    api.nvim_win_set_cursor(self.panel_win, { file.lnum, 0 })
     vim.cmd('normal! zv')
   end)
 
-  async.run(self.run_action, self, 'diff', true):raise_on_error()
+  async.run(self.run_action, self, 'navigate', true, file):raise_on_error()
 end
 
 --- Bind file navigation while a diff window is current, restoring mappings on leave.
@@ -1380,7 +1470,7 @@ function DiffPanel:setup_keymaps()
   end)
 
   map('gu', 'Toggle unified diff', function()
-    local file = self.files[self.current_file]
+    local file = self.current_file
     if self.active_action or not file then
       return
     end
@@ -1539,7 +1629,6 @@ return function(revision, paths, show_commit, opts)
     nodes = {},
     header_lines = 0,
     dirs = {},
-    current_file = 0,
 
     -- Kept across file switches until this review closes.
     scratch = {},
@@ -1613,7 +1702,7 @@ return function(revision, paths, show_commit, opts)
     end
   end
 
-  if self.current_file == 0 and #self.files > 0 then
+  if not self.current_file and #self.files > 0 then
     self:run_action('diff', true)
   end
 end

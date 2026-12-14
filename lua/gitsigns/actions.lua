@@ -997,93 +997,108 @@ end
 
 C_meta.show = { raw_args = true }
 
---- Show changes with a file tree and diff windows. Reuse an empty startup
---- window; otherwise open a new tab.
+--- Review changes in a file tree with a preview beside it. The panel
+--- reuses an empty startup window or opens in a new tab.
+---
+--- Comparisons ~
 ---
 --- ```text
----   :Gitsigns diff           Compare HEAD with the working tree.
----   :Gitsigns diff <commit>  Compare <commit> with the working tree.
----   :Gitsigns diff A..B      Compare A with B.
----   :Gitsigns diff A...B     Compare the merge base of A and B with B.
+---   :Gitsigns diff          Review staged and unstaged changes.
+---   :Gitsigns diff REV      Compare REV with the working tree.
+---   :Gitsigns diff A..B     Compare A with B.
+---   :Gitsigns diff A...B    Compare the merge base of A and B with B.
 --- ```
 ---
---- Use `--commit [revision]` to compare a commit (default: `HEAD`) with its
---- first parent, or the empty tree for a root commit. Its SHA and summary
---- appear above the file tree. Press `<CR>` on either to show the full message
---- beside the panel, and `q` to close the message.
+--- `--commit [REV]` compares a commit with its first parent, or the empty
+--- tree for a root commit. It defaults to `HEAD`. Press `<CR>` on the SHA or
+--- summary to open the message and `q` in the message to close it. Use
+--- [[gitsigns.show()]] for the full commit and patch.
 ---
---- Limit files with Git pathspecs. Use `--` when omitting the revision:
+--- File filters ~
+---
 --- ```text
 ---   :Gitsigns diff -- lua/ doc/
 ---   :Gitsigns diff HEAD lua/gitsigns.lua
 ---   :Gitsigns diff main..HEAD *.lua
 --- ```
---- Paths are relative to the current directory within the repository;
---- otherwise they are relative to the repository root. Escape spaces with
---- backslashes (see [[<f-args>]]).
 ---
---- Use `--diff=none` to show the selected buffer beside the file tree
---- without opening a diff. `--diff=split` is the default:
+--- Pass Git pathspecs after the revision. Use `--` to omit the revision or
+--- end option parsing before paths. Paths are relative to the current
+--- directory when inside the repository, or to the repository root otherwise.
+--- Escape spaces with backslashes (see [[<f-args>]]).
+---
+--- Layouts ~
+---
 --- ```text
----   :Gitsigns diff --diff=none
----   :Gitsigns diff --diff=none main..HEAD -- lua/
+---   --diff=split      Show both sides in splits (default).
+---   --diff=unified    Show deleted lines inline.
+---   --diff=none       Show the file with its usual Gitsigns signs and base.
 --- ```
---- With `--diff=none`, buffers keep their existing Gitsigns signs and
---- comparison base.
 ---
---- Use [[gitsigns.show()]] to view the full commit as text.
+--- Layout options can go before or after the revision. In Lua, set the
+--- `diff` option to the layout name. `--unified` and `{ unified = true }`
+--- also select the unified layout.
 ---
---- Press `g?` in the panel for keys. Directories sort before files at each
---- level and use standard fold commands. Closed directories show their changed
---- file count and total diffstat, including nested files.
---- Click or press `<CR>` on an entry to open it or toggle its directory fold.
---- Newly loaded files open at their first change. Already loaded
---- buffers keep their cursor position using Neovim's normal buffer behaviour.
---- Working-tree and revision buffers stay loaded until the panel closes.
---- Cleanup preserves buffers that were already loaded, modified, or open in
---- other windows.
---- From the panel or a file window, `]f` / `[f` open the next / previous file
---- while keeping focus in the current window. A count skips files; navigation
---- stops at either end.
+--- Panel keys ~
 ---
---- The Unstaged section compares the working tree with the index. The Staged
---- section lists index changes relative to HEAD. Opening a staged row compares
---- HEAD with the working file and shows its usual staged signs. A file appears
---- in both sections when it has both kinds of changes. Untracked files are
---- marked `?` under Unstaged.
+--- ```text
+---   <CR> or click    Open a file or toggle a directory fold.
+---   <S-CR>           Open a file and keep focus in the panel.
+---   ]f / [f          Open the next / previous file. Accepts a count.
+---   s / u            Stage / unstage a file or directory.
+---   <Space>          Toggle staging.
+---   gu               Toggle split and unified layouts.
+---   g?               Show available keys.
+---   q                Close the panel.
+--- ```
 ---
---- With an explicit working-tree base, each file appears once. Columns show
---- index changes (relative to HEAD) and working-tree changes (relative to the
---- index). A blank means unchanged and `?` means untracked. For example,
---- `M ` is staged, ` M` is unstaged, and `MM` has both kinds of changes.
---- Fully staged filenames use [[hl-GitSignsDiffStaged]].
+--- `]f` and `[f` also work from a file window, keep focus there, and stop at
+--- either end of the tree. Use `]c` and `[c` to move between changes in a
+--- diff window. See [[diff-mode]].
 ---
---- Press `s` to stage a file, `u` to unstage it, or `<Space>` to toggle
---- staging. Stage from Unstaged and unstage from Staged. With an explicit
---- working-tree base, `<Space>` stages remaining working-tree changes or
---- unstages a fully staged file.
---- On a directory, these keys act on all listed files beneath it, including
---- nested directories.
---- These actions operate on saved files and leave unsaved buffer edits intact.
---- Staging or unstaging from the panel or a file buffer refreshes the tree
---- and keeps the displayed file while it still has changes.
---- The file list, status columns and diffstats reflect saved files and
---- refresh on write. Unsaved edits appear in the file pane.
---- With [[gitsigns-config-watch_gitdir]] enabled, Git index changes also refresh
---- the panel.
+--- Directories sort before files at each level. Closed folds show the file
+--- count and total diffstat for all listed descendants.
 ---
---- Regular working-tree files are editable. Index snapshots and revision buffers are read-only.
---- See [[diff-mode]] for diff navigation.
+--- File status ~
 ---
---- Press `gu` in the file panel to toggle a unified view, showing
---- deleted lines inline. Start in this layout with `:Gitsigns diff --diff=unified`
---- or `require('gitsigns').diff(nil, nil, { diff = 'unified' })`.
---- `--unified` and `{ unified = true }` are aliases for this layout.
---- Layout options can appear before or after the revision. Use `--` before
---- paths that could be mistaken for options.
---- Staging and reset actions retain their normal comparison base.
+--- - Unstaged compares the index with the working tree. `?` means untracked.
+--- - Staged lists index changes relative to `HEAD`. Its preview shows `HEAD`
+---   beside the working file, with its usual staged signs.
 ---
---- @param revision string? (default: working tree)
+--- A partially staged file appears in both sections. With an explicit
+--- working-tree base, each file appears once. The first status column shows
+--- index changes relative to `HEAD`. The second shows working-tree changes
+--- relative to the index. `M ` is staged, ` M` is unstaged, and `MM` is both.
+--- A blank means unchanged. Fully staged filenames use [[hl-GitSignsDiffStaged]].
+---
+--- Staging ~
+---
+--- Staging keys are available for working-tree comparisons.
+---
+--- - Stage from Unstaged and unstage from Staged. With an explicit
+---   working-tree base, `<Space>` stages remaining changes first, or
+---   unstages a fully staged file.
+--- - Directory actions apply to all listed descendants. Panel staging uses
+---   saved files and leaves unsaved edits intact. Staging and reset commands
+---   in a file buffer use its normal Gitsigns comparison base.
+--- - Staging the last hunk in the displayed file leaves a dimmed `✓` row
+---   in Unstaged until you open another entry. Directory counts and actions
+---   skip it. Use `u` or `<Space>` on it to unstage. If `]f` or `[f` takes
+---   you to another unstaged file, the cursor goes to its first change.
+---
+--- Buffers and refresh ~
+---
+--- - Regular working-tree files are editable. Index and revision buffers
+---   are read-only.
+--- - Newly loaded files open at the first change. Loaded files keep their
+---   cursor position. Closing the panel preserves buffers that were already
+---   loaded, are modified, or are open in another window.
+--- - The file tree and diffstats reflect saved files. Writes refresh them.
+---   Staging and unstaging also refresh the tree and keep the current file
+---   open while it has changes. External index changes refresh the tree
+---   when [[gitsigns-config-watch_gitdir]] is enabled.
+---
+--- @param revision string? Defaults to staged and unstaged changes.
 --- @param paths string[]? Git pathspecs.
 --- @param opts Gitsigns.DiffPanelOpts? Additional options.
 --- @param callback? fun(err?: string)
