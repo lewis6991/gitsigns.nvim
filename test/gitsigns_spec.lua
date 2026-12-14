@@ -395,6 +395,41 @@ describe('gitsigns (with screen)', function()
       setup_gitsigns(config)
     end)
 
+    it('blames the new row when the previous row has no blame', function()
+      exec_lua(function()
+        local blame = require('gitsigns.current_line_blame')
+        vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'File header', 'changed line' })
+
+        -- The pending read must handle the move if a new update cannot run.
+        vim.opt.eventignore:append('CursorMoved')
+        blame.set_source(vim.api.nvim_get_current_buf(), {
+          username = 'tester',
+          read = function(lnum)
+            if lnum == 1 then
+              require('gitsigns.async').await(1, function(resume)
+                _G.resume_blame = resume
+              end)
+              return
+            end
+
+            return require('gitsigns.git.blame').get_blame_nc('dummy.txt', lnum)
+          end,
+        })
+        blame.refresh()
+      end)
+      expectf(function()
+        eq(true, exec_lua('return _G.resume_blame ~= nil'))
+      end)
+
+      exec_lua(function()
+        vim.api.nvim_win_set_cursor(0, { 2, 0 })
+        _G.resume_blame()
+      end)
+      expectf(function()
+        eq(2, get_buf_var(0, 'gitsigns_blame_line_dict').final_lnum)
+      end)
+    end)
+
     local function blame_line_ui_test(autocrlf, file_ending)
       setup_test_repo()
       exec_lua([[vim.g.editorconfig = false]])

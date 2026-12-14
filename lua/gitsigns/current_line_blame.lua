@@ -239,14 +239,14 @@ local function update(bufnr)
     return
   end
 
-  if not blame_info then
-    reset(bufnr)
+  if lnum ~= get_lnum(winid) then
+    -- The cursor can move while reading a row with no blame.
+    update(bufnr)
     return
   end
 
-  if lnum ~= get_lnum(winid) then
-    -- Cursor has moved during events; abort and tr-trigger another update
-    update(bufnr)
+  if not blame_info then
+    reset(bufnr)
     return
   end
 
