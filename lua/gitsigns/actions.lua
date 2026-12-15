@@ -1126,35 +1126,52 @@ function M.diff(revision, paths, opts, callback)
   async_run(callback, require('gitsigns.actions.diff'), revision, paths, opts and opts.commit, opts)
 end
 
---- Remove diff options, preserving literal paths after --.
+--- Remove diff options before `--`. Other arguments after the revision are paths.
+--- Keep parsing after an unknown option so completion can use the remaining arguments.
 --- @param args string[]
---- @return Gitsigns.DiffPanelOpts
+--- @return Gitsigns.DiffPanelOpts opts
+--- @return string? err
 local function parse_diff_options(args)
   local opts = {} --- @type Gitsigns.DiffPanelOpts
+  local err --- @type string?
   local i = 1
   while args[i] and args[i] ~= '--' do
-    local mode = args[i] == '--unified' and 'unified' or args[i]:match('^%-%-diff=(.*)$')
-    if args[i] == '--commit' then
+    local arg = args[i]
+    if arg == '--commit' then
       opts.commit = true
       table.remove(args, i)
-    elseif args[i] == '--patch' then
+    elseif arg == '--patch' then
       opts.patch = true
       table.remove(args, i)
-    elseif mode then
-      --- @cast mode Gitsigns.DiffMode
-      opts.diff = mode
+    elseif arg == '--unified' then
+      opts.diff = 'unified'
       table.remove(args, i)
     else
-      i = i + 1
+      local mode = arg:match('^%-%-diff=(.*)$')
+      if mode then
+        --- @cast mode Gitsigns.DiffMode
+        opts.diff = mode
+        table.remove(args, i)
+      elseif i == 1 and vim.startswith(arg, '--') then
+        err = err or ('Unknown diff option: %s'):format(arg)
+        table.remove(args, i)
+      else
+        i = i + 1
+      end
     end
   end
-  return opts
+  return opts, err
 end
 
 --- Separate the optional revision from Git pathspecs.
 --- @param args string[]
 function C.diff(args)
-  local opts = parse_diff_options(args)
+  local opts, err = parse_diff_options(args)
+  if err then
+    message.error('%s', err)
+    return
+  end
+
   local revision = args[1]
   local first_path = 2
   if revision == '--' then

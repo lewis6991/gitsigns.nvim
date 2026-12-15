@@ -4788,10 +4788,11 @@ describe('diff panel', function()
     eq({ { 'original' }, { 'topic' } }, diff_state())
   end)
 
-  it('rejects unsupported diff layouts without opening a review', function()
+  it('rejects invalid diff options without opening a review', function()
     for _, case in ipairs({
       { '--diff=invalid', 'Invalid diff mode: invalid (expected none, split, or unified)' },
       { '--patch --diff=none', 'Invalid patch layout: none (expected split or unified)' },
+      { '--patch --mode=split', 'Unknown diff option: --mode=split' },
     }) do
       api.nvim_command('Gitsigns diff ' .. case[1])
       helpers.expectf(function()
