@@ -941,16 +941,7 @@ return function(revision, paths, show_commit, opts)
     stop_watching()
   end
 
-  -- Reuse only a pristine startup window; existing work keeps its own tab.
-  if
-    #api.nvim_list_tabpages() > 1
-    or fn.winlayout()[1] ~= 'leaf' -- Floating UI does not count as an existing split.
-    or api.nvim_buf_get_name(0) ~= ''
-    or vim.bo.buftype ~= ''
-    or vim.bo.modified
-    or api.nvim_buf_line_count(0) > 1
-    or fn.getline(1) ~= ''
-  then
+  if not FileTree.can_reuse_tab() then
     vim.cmd.tabnew()
   end
 

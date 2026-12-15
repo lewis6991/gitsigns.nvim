@@ -619,12 +619,68 @@ function Tree:show_navigation_help()
   M.show_help(self.buf, 'File panel', lines)
 end
 
-local function close_diff_tab()
-  if #api.nvim_list_tabpages() == 1 then
-    vim.cmd.tabnew()
-    vim.cmd.tabprevious()
+--- Reuse a pristine startup window. Floating UI does not count as a split.
+--- @return boolean
+function M.can_reuse_tab()
+  return #api.nvim_list_tabpages() == 1
+    and fn.winlayout()[1] == 'leaf'
+    and api.nvim_buf_get_name(0) == ''
+    and vim.bo.buftype == ''
+    and not vim.bo.modified
+    and api.nvim_buf_line_count(0) == 1
+    and fn.getline(1) == ''
+end
+
+--- Close a review tab that failed to open and restore its source window.
+--- @param tab? integer
+--- @param win integer
+function M.close_failed_tab(tab, win)
+  if not tab or not api.nvim_tabpage_is_valid(tab) then
+    return
   end
-  vim.cmd.tabclose()
+
+  local restore_focus = api.nvim_get_current_tabpage() == tab
+  vim.cmd.tabclose({ args = { tostring(api.nvim_tabpage_get_number(tab)) }, mods = { hide = true } })
+  if restore_focus and api.nvim_win_is_valid(win) then
+    api.nvim_set_current_win(win)
+  end
+end
+
+--- Record the new tab before user TabNew and TabNewEntered hooks run.
+--- @param keepalt? boolean
+--- @return integer
+function M.open_tab(keepalt)
+  local win = api.nvim_get_current_win()
+  local tabs = api.nvim_list_tabpages()
+  local tab --- @type integer?
+  local record_tab = api.nvim_create_autocmd('WinNew', {
+    callback = function()
+      local current = api.nvim_get_current_tabpage()
+      if not vim.tbl_contains(tabs, current) then
+        tab = current
+        return true
+      end
+    end,
+  })
+  local ok, err = pcall(vim.cmd.tabnew, { mods = { keepalt = keepalt } })
+  if not tab then
+    api.nvim_del_autocmd(record_tab)
+  end
+  if not ok then
+    M.close_failed_tab(tab, win)
+    error(err, 0)
+  end
+  return tab or api.nvim_get_current_tabpage()
+end
+
+function M.close_tab()
+  local tab = api.nvim_get_current_tabpage()
+  if #api.nvim_list_tabpages() == 1 then
+    M.open_tab()
+  end
+  if api.nvim_tabpage_is_valid(tab) then
+    vim.cmd.tabclose({ args = { tostring(api.nvim_tabpage_get_number(tab)) } })
+  end
 end
 
 function Tree:setup_keymaps()
@@ -649,7 +705,7 @@ function Tree:setup_keymaps()
   self:map('g?', 'Show available keys', function()
     self:show_navigation_help()
   end)
-  self:map('q', 'Close diff', close_diff_tab)
+  self:map('q', 'Close diff', M.close_tab)
 end
 
 --- The tree owns its buffer and update group. It never acquires a repository.
@@ -665,11 +721,10 @@ end
 --- @field on_select fun(node: Gitsigns.DiffNode?, keep_focus: boolean, navigate?: boolean)
 
 --- @param opts Gitsigns.FileTreeOptions
+--- @param win integer
+--- @param buf integer
 --- @return Gitsigns.FileTree
-function M.open(opts)
-  vim.cmd.vsplit({ mods = { split = 'topleft', keepalt = true } })
-  local win = api.nvim_get_current_win()
-  local buf = api.nvim_create_buf(false, true)
+local function setup_tree(opts, win, buf)
   api.nvim_win_set_buf(win, buf)
   api.nvim_buf_set_name(buf, opts.name)
   local self = setmetatable(
@@ -704,6 +759,29 @@ function M.open(opts)
     end,
   })
   return self
+end
+
+--- @param opts Gitsigns.FileTreeOptions
+--- @return Gitsigns.FileTree
+function M.open(opts)
+  vim.cmd.vsplit({ mods = { split = 'topleft', keepalt = true } })
+  local win = api.nvim_get_current_win()
+  local buf --- @type integer?
+  local ok, tree = pcall(function()
+    buf = api.nvim_create_buf(false, true)
+    return setup_tree(opts, win, buf)
+  end)
+  if not ok then
+    -- BufEnter can fail before the caller receives the tree and can close it.
+    if api.nvim_win_is_valid(win) then
+      pcall(api.nvim_win_close, win, true)
+    end
+    if buf and api.nvim_buf_is_valid(buf) then
+      pcall(api.nvim_buf_delete, buf, { force = true })
+    end
+    error(tree, 0)
+  end
+  return tree
 end
 
 M.entry = file_entry

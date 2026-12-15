@@ -273,47 +273,6 @@ local function backing_lnum(source, buf, lnum)
   return lnum + offset
 end
 
---- Close a diff tab that failed to open and restore its source window.
---- @param tab? integer
---- @param win integer
-local function close_failed_tab(tab, win)
-  if not tab or not api.nvim_tabpage_is_valid(tab) then
-    return
-  end
-  local restore_focus = api.nvim_get_current_tabpage() == tab
-  vim.cmd.tabclose({ args = { tostring(api.nvim_tabpage_get_number(tab)) }, mods = { hide = true } })
-  if restore_focus and api.nvim_win_is_valid(win) then
-    api.nvim_set_current_win(win)
-  end
-end
-
---- Record the new tab before user TabNew and TabNewEntered hooks run.
---- @param keepalt? boolean
---- @return integer
-local function open_diff_tab(keepalt)
-  local win = api.nvim_get_current_win()
-  local tabs = api.nvim_list_tabpages()
-  local tab --- @type integer?
-  local record_tab = api.nvim_create_autocmd('WinNew', {
-    callback = function()
-      local current = api.nvim_get_current_tabpage()
-      if not vim.tbl_contains(tabs, current) then
-        tab = current
-        return true
-      end
-    end,
-  })
-  local ok, err = pcall(vim.cmd.tabnew, { mods = { keepalt = keepalt } })
-  if not tab then
-    api.nvim_del_autocmd(record_tab)
-  end
-  if not ok then
-    close_failed_tab(tab, win)
-    error(err, 0)
-  end
-  return tab or api.nvim_get_current_tabpage()
-end
-
 --- Populate the new tab with the two sides of a native diff.
 --- @param row    Gitsigns.PatchRow
 --- @param file   Gitsigns.PatchFile
@@ -398,7 +357,7 @@ local function open_backing_diff(repo, row, gutter)
       and api.nvim_get_current_buf() == buf
       and api.nvim_win_get_cursor(win)[1] == lnum
     then
-      tab = open_diff_tab(true)
+      tab = FileTree.open_tab(true)
       show_backing_diff(row, file, old, new, gutter)
     end
   end)
@@ -407,7 +366,7 @@ local function open_backing_diff(repo, row, gutter)
     ref:release()
   end
   if not ok then
-    close_failed_tab(tab, win)
+    FileTree.close_failed_tab(tab, win)
     error(err, 0)
   end
 end
@@ -1287,7 +1246,7 @@ local function setup_pane(pane, win, digits, gutter)
     FileTree.show_help(buf, 'Patch buffer')
   end, 'Show available keys')
 
-  nmap('q', '<cmd>tabclose<CR>', 'Close review')
+  nmap('q', FileTree.close_tab, 'Close review')
 
   if pane.peer then
     -- Wrapped lines and independent folds would shift the aligned rows.
@@ -1383,7 +1342,8 @@ end
 --- @field file_headers   table<string, integer>
 --- @field max_lnum       integer
 --- @field sidebar?       Gitsigns.FileTree
---- @field tab?           integer
+--- @field opened_tab?    integer
+--- @field startup?       { win: integer, buffer: Gitsigns.BufferHandle }
 --- @field pending_visit? { key: string, keep_focus: boolean, lnum: integer }
 local PatchView = {}
 PatchView.__index = PatchView
@@ -1570,8 +1530,16 @@ function PatchView:display(digits, comparison)
     concealcursor = vim.wo.concealcursor,
   }
 
-  self.tab = open_diff_tab()
-  vim.bo.bufhidden = 'wipe'
+  if FileTree.can_reuse_tab() then
+    -- Keep the startup buffer available until the patch finishes loading.
+    self.startup = {
+      win = api.nvim_get_current_win(),
+      buffer = DiffBuffers.hold(api.nvim_get_current_buf(), false, true),
+    }
+  else
+    self.opened_tab = FileTree.open_tab()
+    vim.bo.bufhidden = 'wipe'
+  end
   api.nvim_win_set_buf(0, pane.buf)
   local win = api.nvim_get_current_win()
   self.sidebar = FileTree.open({
@@ -1854,8 +1822,40 @@ function PatchView:load(paths, cwd, show_commit)
   end
 end
 
+--- @param restore boolean
+function PatchView:release_startup(restore)
+  local startup = self.startup
+  if not startup then
+    return
+  end
+
+  local buf, win = startup.buffer.buf, startup.win
+  local pane = self.panes[1]
+  if
+    restore
+    and pane
+    and api.nvim_win_is_valid(win)
+    and api.nvim_win_get_buf(win) == pane.buf
+    and api.nvim_buf_is_valid(buf)
+  then
+    pcall(api.nvim_win_set_buf, win, buf)
+  end
+
+  startup.buffer:release()
+  self.startup = nil
+  if
+    not restore
+    and api.nvim_buf_is_valid(buf)
+    and #fn.win_findbuf(buf) == 0
+    and api.nvim_buf_get_name(buf) == ''
+    and not vim.bo[buf].modified
+  then
+    pcall(api.nvim_buf_delete, buf, {})
+  end
+end
+
 function PatchView:discard()
-  close_failed_tab(self.tab, self.source_win)
+  FileTree.close_failed_tab(self.opened_tab, self.source_win)
   local sidebar = self.sidebar
   if sidebar and api.nvim_buf_is_valid(sidebar.buf) then
     api.nvim_buf_delete(sidebar.buf, { force = true })
@@ -1893,6 +1893,7 @@ function M.open(repo, revision, paths, cwd, show_commit, source_win, source_buf,
   }, PatchView)
 
   local ok, err = pcall(view.load, view, paths, cwd, show_commit)
+  view:release_startup(not ok)
   if not ok then
     view:discard()
     error(err, 0)

@@ -324,6 +324,93 @@ describe('diff panel', function()
     api.nvim_set_current_dir(helpers.scratch)
   end)
 
+  it('opens the patch in the startup window and closes cleanly', function()
+    helpers.write_to_file(helpers.test_file, { 'changed' })
+
+    for _, layout in ipairs({ 'unified', 'split' }) do
+      local tab = api.nvim_get_current_tabpage()
+      local win = api.nvim_get_current_win()
+      open_patch('--diff=' .. layout)
+      eq({ tab }, api.nvim_list_tabpages())
+      eq(win, api.nvim_get_current_win())
+
+      helpers.feed('q')
+      eq(1, #api.nvim_list_tabpages())
+      eq(1, #api.nvim_tabpage_list_wins(0))
+      eq('', api.nvim_buf_get_name(0))
+      eq({ '' }, api.nvim_buf_get_lines(0, 0, -1, false))
+    end
+  end)
+
+  it('opens the patch in a new tab when the unnamed buffer has edits', function()
+    helpers.write_to_file(helpers.test_file, { 'changed' })
+    local draft = api.nvim_get_current_buf()
+    api.nvim_buf_set_lines(draft, 0, -1, false, { 'unsaved draft' })
+
+    open_patch()
+    eq(2, #api.nvim_list_tabpages())
+    helpers.feed('q')
+    eq(draft, api.nvim_get_current_buf())
+    eq({ 'unsaved draft' }, api.nvim_buf_get_lines(draft, 0, -1, false))
+  end)
+
+  it('restores the startup window when the patch sidebar fails to open', function()
+    helpers.write_to_file(helpers.test_file, { 'changed' })
+    local tab = api.nvim_get_current_tabpage()
+    local win = api.nvim_get_current_win()
+    local buf = api.nvim_get_current_buf()
+    exec_lua(function()
+      vim.api.nvim_create_autocmd('BufEnter', {
+        callback = function(event)
+          if
+            vim.bo[event.buf].buftype == 'nofile'
+            and vim.api.nvim_buf_get_name(event.buf) == ''
+            and vim.fn.winlayout()[1] ~= 'leaf'
+          then
+            error('Patch sidebar could not open')
+          end
+        end,
+      })
+    end)
+
+    api.nvim_command('Gitsigns diff --patch')
+    helpers.expectf(function()
+      local messages = api.nvim_exec2('messages', { output = true }).output
+      assert(messages:find('Patch sidebar could not open', 1, true), messages)
+      eq({ tab }, api.nvim_list_tabpages())
+      eq({ win }, api.nvim_tabpage_list_wins(tab))
+      eq(win, api.nvim_get_current_win())
+      eq(buf, api.nvim_get_current_buf())
+    end)
+  end)
+
+  it('keeps the patch active when its replacement tab fails to open', function()
+    helpers.write_to_file(helpers.test_file, { 'changed' })
+    open_patch()
+    local tab = api.nvim_get_current_tabpage()
+    local win = api.nvim_get_current_win()
+    local buf = api.nvim_get_current_buf()
+    exec_lua(function()
+      vim.api.nvim_create_autocmd('TabNewEntered', {
+        once = true,
+        callback = function()
+          error('Replacement tab could not open')
+        end,
+      })
+    end)
+
+    helpers.feed('q')
+    local messages = api.nvim_exec2('messages', { output = true }).output
+    assert(messages:find('Replacement tab could not open', 1, true), messages)
+    eq({ tab }, api.nvim_list_tabpages())
+    eq(win, api.nvim_get_current_win())
+    eq(buf, api.nvim_get_current_buf())
+
+    helpers.feed('q')
+    eq(1, #api.nvim_list_tabpages())
+    eq('', api.nvim_buf_get_name(0))
+  end)
+
   it('includes saved untracked files in both review views', function()
     helpers.write_to_file(helpers.scratch .. '/new.txt', { 'new file' })
     open_diff()
@@ -401,6 +488,10 @@ describe('diff panel', function()
       helpers.write_to_file(helpers.test_file, { 'changed' })
       if view == 'full file diff' then
         open_patch('HEAD')
+      else
+        -- A named buffer makes the patch open in a new tab.
+        helpers.edit(helpers.test_file)
+        helpers.wait_for_attach()
       end
       local win = api.nvim_get_current_win()
       local tabs = api.nvim_list_tabpages()
@@ -494,6 +585,7 @@ describe('diff panel', function()
       vim.keymap.set('n', 'q', '<Nop>', { buffer = buf, desc = 'User mapping' })
       return buf
     end, second)
+    helpers.edit(helpers.test_file)
     local source = api.nvim_get_current_win()
     open_patch()
     local patch = api.nvim_get_current_buf()
@@ -1509,7 +1601,6 @@ describe('diff panel', function()
     helpers.write_to_file(later, { 'second change' })
     pause_blob_read('HEAD:z.txt')
 
-    local source = api.nvim_get_current_win()
     exec_lua(function()
       require('gitsigns').diff(nil, nil, { patch = true }, function(err)
         assert(not err, err)
@@ -1525,7 +1616,7 @@ describe('diff panel', function()
     exec_lua('_G.resume_read()')
     helpers.expectf(function()
       eq(true, exec_lua('return _G.patch_done == true'))
-      eq(source, api.nvim_get_current_win())
+      eq('', api.nvim_buf_get_name(0))
       eq(1, #api.nvim_list_tabpages())
       for _, buf in ipairs(api.nvim_list_bufs()) do
         eq(false, vim.startswith(api.nvim_buf_get_name(buf), 'gitsigns-patch://'))
