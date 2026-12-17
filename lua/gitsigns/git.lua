@@ -12,9 +12,21 @@ M.Repo = Repo
 M.FileMode = {
   missing = '000000',
   regular = '100644',
+  executable = '100755',
   symlink = '120000',
   gitlink = '160000',
 }
+
+--- @param mode integer Filesystem mode.
+--- @param trust_file_mode boolean
+--- @param index_mode? string
+--- @return Gitsigns.GitFileMode
+function M.regular_file_mode(mode, trust_file_mode, index_mode)
+  if trust_file_mode then
+    return bit.band(mode, 64) ~= 0 and M.FileMode.executable or M.FileMode.regular
+  end
+  return index_mode == M.FileMode.executable and M.FileMode.executable or M.FileMode.regular
+end
 
 --- @class Gitsigns.GitObj
 --- @field file string
@@ -189,7 +201,7 @@ function Obj:get_compare_text(revision, relpath)
 end
 
 --- @param file string
-local function autocmd_changed(file)
+function M.notify_changed(file)
   vim.schedule(function()
     vim.api.nvim_exec_autocmds('User', {
       pattern = 'GitSignsChanged',
@@ -202,7 +214,7 @@ end
 --- @async
 function Obj:unstage_file()
   self.repo:command({ 'reset', '--', assert(self.relpath) })
-  autocmd_changed(self.file)
+  M.notify_changed(self.file)
 end
 
 --- Stage saved files, or restore their index entries to HEAD.
@@ -263,7 +275,7 @@ function M.stage_files(repo, entries, how, section)
 
   for i, path in ipairs(paths) do
     paths[i] = vim.fs.joinpath(repo.toplevel, path)
-    autocmd_changed(paths[i])
+    M.notify_changed(paths[i])
   end
 
   return paths
@@ -318,7 +330,7 @@ function Obj:stage_blob(object)
   if err then
     return err
   end
-  autocmd_changed(self.file)
+  M.notify_changed(self.file)
 end
 
 --- @async
@@ -373,7 +385,7 @@ function Obj:stage_hunks(hunks, invert)
   -- for the changes to settle.
   sleep(100)
 
-  autocmd_changed(self.file)
+  M.notify_changed(self.file)
 end
 
 --- @async

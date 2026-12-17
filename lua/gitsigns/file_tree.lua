@@ -263,7 +263,7 @@ function Tree:build_tree(displayed)
   self.nodes = {}
 
   local headings = {} --- @type integer[]
-  local staged = just_staged_entry(self.sections, displayed)
+  local staged = self.keep_just_staged and just_staged_entry(self.sections, displayed)
   for _, section in ipairs(self.sections) do
     local extra = section.kind == 'unstaged' and staged or nil
     if #section.entries > 0 or extra then
@@ -477,10 +477,11 @@ function Tree:mark(node)
 end
 
 --- Find a row after a refresh. A file can move to the other section.
---- @param nodes table<string, Gitsigns.DiffNode>
+--- @private
 --- @param previous Gitsigns.DiffNode
 --- @return Gitsigns.DiffNode?
-local function find_node(nodes, previous)
+function Tree:find_node(previous)
+  local nodes = self.nodes
   local node = nodes[previous.key]
   if node or previous.directory or not previous.section then
     return node
@@ -513,12 +514,12 @@ function Tree:redraw_in_window(prev)
   self:render(prev)
 
   -- The displayed diff and the panel cursor can refer to different files.
-  local displayed = prev and find_node(self.nodes, prev)
+  local displayed = prev and self:find_node(prev)
   self:mark(displayed)
 
   -- Keep the selected path when it survives; otherwise select a nearby file.
   if #self.files > 0 then
-    local selected = node and find_node(self.nodes, node)
+    local selected = node and self:find_node(node)
     local index = math.min(node and node.file_index or 1, #self.files)
     api.nvim_win_set_cursor(self.win, {
       selected and selected.lnum or assert(self.files[index]).lnum,
@@ -716,6 +717,7 @@ end
 --- @field revision? string
 --- @field commit? string[]
 --- @field changes boolean Include change navigation in help.
+--- @field keep_just_staged? boolean Keep the displayed file under Unstaged after staging.
 --- @field open_desc string
 --- @field can_navigate? fun(): boolean
 --- @field on_select fun(node: Gitsigns.DiffNode?, keep_focus: boolean, navigate?: boolean)

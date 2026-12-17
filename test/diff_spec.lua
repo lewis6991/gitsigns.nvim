@@ -109,6 +109,7 @@ local function pause_blob_read(object)
       if blob == oid then
         Repo.get_file_text = read
         require('gitsigns.async').await(1, function(resume)
+          _G.paused_blob_repo = self
           _G.resume_read = resume
         end)
       end
@@ -354,6 +355,631 @@ describe('diff panel', function()
     eq({ 'unsaved draft' }, api.nvim_buf_get_lines(draft, 0, -1, false))
   end)
 
+  it('stages and unstages a patch hunk without changing the displayed diff', function()
+    local original = vim.tbl_map(tostring, helpers.fn.range(1, 40))
+    helpers.write_to_file(helpers.test_file, original)
+    git('commit', '-am', 'Track lines for two hunks')
+    local changed = vim.deepcopy(original)
+    changed[2], changed[38] = 'first change', 'second change'
+    table.insert(changed, 3, 'inserted line')
+    helpers.write_to_file(helpers.test_file, changed)
+
+    open_patch('--diff=split')
+    local right = api.nvim_get_current_win()
+    local left = other_patch_win(right)
+    local buf = api.nvim_get_current_buf()
+    helpers.feed(']c')
+    local first = api.nvim_win_get_cursor(right)
+    eq('first change', api.nvim_get_current_line())
+    helpers.feed(']c')
+    local second = api.nvim_win_get_cursor(right)
+    eq('second change', api.nvim_get_current_line())
+    local context = first[1] + 20
+    local fold = helpers.fn.foldclosed(context)
+    eq(true, fold > 0)
+    local before = api.nvim_buf_get_lines(buf, 0, -1, true)
+    local base = api.nvim_buf_get_lines(api.nvim_win_get_buf(left), 0, -1, true)
+
+    local function hunk_sign(row)
+      return exec_lua(function(row)
+        local marks = vim.api.nvim_buf_get_extmarks(0, -1, { row - 1, 0 }, { row - 1, -1 }, {
+          details = true,
+        })
+        for _, mark in ipairs(marks) do
+          if mark[4].sign_hl_group then
+            return mark[4].sign_hl_group
+          end
+        end
+      end, row)
+    end
+
+    local index = vim.deepcopy(original)
+    eq('GitSignsChange', hunk_sign(second[1]))
+    index[38] = 'second change'
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      eq(index, git_output('show', ':dummy.txt'))
+      eq('GitSignsStagedChange', hunk_sign(second[1]))
+      eq('GitSignsChange', hunk_sign(first[1]))
+    end)
+    eq(second, api.nvim_win_get_cursor(right))
+    eq(fold, helpers.fn.foldclosed(context))
+    eq(before, api.nvim_buf_get_lines(buf, 0, -1, true))
+    eq(base, api.nvim_buf_get_lines(api.nvim_win_get_buf(left), 0, -1, true))
+
+    api.nvim_win_set_cursor(right, first)
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      eq(changed, git_output('show', ':dummy.txt'))
+      eq('GitSignsStagedChange', hunk_sign(first[1]))
+    end)
+
+    -- The first hunk shifted the second hunk's position in the index.
+    api.nvim_win_set_cursor(right, second)
+    api.nvim_command('Gitsigns stage_hunk')
+    local remaining = vim.deepcopy(changed)
+    remaining[39] = original[38]
+    helpers.expectf(function()
+      eq(remaining, git_output('show', ':dummy.txt'))
+      eq('GitSignsChange', hunk_sign(second[1]))
+      eq('GitSignsStagedChange', hunk_sign(first[1]))
+    end)
+
+    local external = vim.deepcopy(remaining)
+    external[22] = 'staged outside the review'
+    helpers.write_to_file(helpers.test_file, external)
+    git('add', 'dummy.txt')
+    helpers.write_to_file(helpers.test_file, changed)
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      local messages = api.nvim_exec2('messages', { output = true }).output
+      eq(true, messages:find('Press R to refresh', 1, true) ~= nil, messages)
+      eq(external, git_output('show', ':dummy.txt'))
+    end)
+    git('add', 'dummy.txt')
+    eq(changed, git_output('show', ':dummy.txt'))
+  end)
+
+  it('follows a file across patch sections when staging and unstaging lines', function()
+    helpers.write_to_file(helpers.scratch .. '/a.txt', { 'another change' })
+    helpers.write_to_file(helpers.test_file, { 'stage this', 'keep staged' })
+
+    open_patch()
+    local tab = api.nvim_get_current_tabpage()
+    local win = api.nvim_get_current_win()
+    local buf = api.nvim_get_current_buf()
+    local unstaged = expect_patch_file('  dummy.txt', buf)
+    select_file('dummy.txt')
+    api.nvim_win_set_cursor(win, { unstaged + 1, 0 })
+    eq('stage this', api.nvim_get_current_line())
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      eq({ 'stage this', 'keep staged' }, git_output('show', ':dummy.txt'))
+    end)
+    expect_patch_file('  dummy.txt', buf)
+
+    select_file('dummy.txt', 'R', 'Unstaged')
+    local header = expect_patch_file('  dummy.txt  ·  Staged', buf)
+    eq(tab, api.nvim_get_current_tabpage())
+    eq(buf, api.nvim_win_get_buf(win))
+    eq(header, api.nvim_win_get_cursor(win)[1])
+    eq('gitsigns-diff', exec_lua('return vim.bo.filetype'))
+    eq(true, api.nvim_get_current_line():match(' dummy%.txt$') ~= nil)
+
+    select_file('dummy.txt', nil, 'Staged')
+    local first = helpers.fn.search('^stage this$', 'nw')
+    api.nvim_command(('%d,%dGitsigns stage_hunk'):format(first, first))
+    helpers.expectf(function()
+      eq({ 'original', 'keep staged' }, git_output('show', ':dummy.txt'))
+    end)
+    helpers.feed('R')
+    expect_patch_file('  dummy.txt', buf)
+    expect_patch_file('  dummy.txt  ·  Staged', buf)
+  end)
+
+  it('renders a restarted patch refresh incrementally', function()
+    local screen = require('nvim-test.screen').new(90, 16)
+    screen:attach()
+    finally(function()
+      screen:detach()
+    end)
+    local later = helpers.scratch .. '/z.txt'
+    helpers.write_to_file(later, { 'base' })
+    git('add', 'z.txt')
+    git('commit', '-m', 'Track the second file')
+    helpers.write_to_file(helpers.test_file, { 'first file before refresh' })
+    helpers.write_to_file(later, { 'before refresh' })
+
+    open_patch('--diff=split')
+    expect_patch_file('  z.txt')
+    select_file('z.txt')
+    local right = api.nvim_get_current_win()
+    local buf = api.nvim_win_get_buf(right)
+    local old = api.nvim_win_get_buf(other_patch_win(right))
+    pause_diff_read(1)
+    -- The first refresh sees an extra path that the replacement must omit.
+    local obsolete = helpers.scratch .. '/obsolete.txt'
+    helpers.write_to_file(obsolete, { 'obsolete change' })
+    pause_blob_read('HEAD:z.txt')
+    helpers.feed('R')
+    wait_for_diff_read()
+    eq({ 'Refreshing patch...' }, api.nvim_buf_get_lines(buf, 0, -1, true))
+    eq({ 'Refreshing patch...' }, api.nvim_buf_get_lines(old, 0, -1, true))
+
+    eq(0, helpers.fn.delete(obsolete))
+    helpers.write_to_file(helpers.test_file, { 'first file after refresh' })
+    helpers.write_to_file(later, { 'after refresh' })
+    helpers.feed('R')
+    helpers.expectf(function()
+      eq(true, exec_lua('return _G.resume_read ~= nil'))
+    end)
+    eq(
+      { '', 'first file after refresh', 'Refreshing (1/2)' },
+      api.nvim_buf_get_lines(buf, 0, -1, true)
+    )
+    eq({ '', 'original', 'Refreshing (1/2)' }, api.nvim_buf_get_lines(old, 0, -1, true))
+    screen:expect({ any = 'Refreshing %(1/2%)' })
+
+    exec_lua('_G.resume_read()')
+    local header = expect_patch_file('  z.txt', buf)
+    local latest = { '', 'first file after refresh', 'after refresh' }
+    helpers.expectf(function()
+      eq(latest, api.nvim_buf_get_lines(buf, 0, -1, true))
+      eq(header, api.nvim_win_get_cursor(right)[1])
+    end)
+
+    local refs = exec_lua(function()
+      _G.refresh_repo = _G.paused_diff_read.repo
+      return _G.refresh_repo._refs
+    end)
+    resume_diff_read()
+    helpers.expectf(function()
+      -- Wait for the superseded task to release its repository reference.
+      eq(refs - 1, exec_lua('return _G.refresh_repo._refs'))
+      eq(latest, api.nvim_buf_get_lines(buf, 0, -1, true))
+    end)
+  end)
+
+  it('restarts the initial patch load while reading a later file', function()
+    local later = helpers.scratch .. '/z.txt'
+    helpers.write_to_file(later, { 'base' })
+    git('add', 'z.txt')
+    git('commit', '-m', 'Track a second file')
+    helpers.write_to_file(helpers.test_file, { 'older change' })
+    helpers.write_to_file(later, { 'change removed before refresh' })
+    pause_blob_read('HEAD:z.txt')
+
+    local win = api.nvim_get_current_win()
+    exec_lua(function()
+      require('gitsigns').diff(nil, nil, { patch = true }, function(err)
+        assert(not err, err)
+        _G.patch_done = true
+      end)
+    end)
+    helpers.expectf(function()
+      eq(true, exec_lua('return _G.resume_read ~= nil'))
+      eq('gitsigns-patch', exec_lua('return vim.bo.filetype'))
+    end)
+    local buf = api.nvim_get_current_buf()
+    eq({ '', 'original', 'older change' }, api.nvim_buf_get_lines(buf, 0, -1, true))
+
+    helpers.write_to_file(helpers.test_file, { 'latest change' })
+    helpers.write_to_file(later, { 'base' })
+    helpers.feed('R')
+    local latest = { '', 'original', 'latest change' }
+    helpers.expectf(function()
+      eq(latest, api.nvim_buf_get_lines(buf, 0, -1, true))
+      eq(true, exec_lua('return _G.patch_done == true'))
+      eq(win, api.nvim_get_current_win())
+      eq(buf, api.nvim_get_current_buf())
+    end)
+
+    local refs = exec_lua('return _G.paused_blob_repo._refs')
+    exec_lua('_G.resume_read()')
+    helpers.expectf(function()
+      eq(refs - 1, exec_lua('return _G.paused_blob_repo._refs'))
+      eq(latest, api.nvim_buf_get_lines(buf, 0, -1, true))
+    end)
+  end)
+
+  it('keeps the patch open when refresh fails during the initial load', function()
+    local later = helpers.scratch .. '/z.txt'
+    helpers.write_to_file(later, { 'base' })
+    git('add', 'z.txt')
+    git('commit', '-m', 'Track a second file')
+    helpers.write_to_file(helpers.test_file, { 'first change' })
+    helpers.write_to_file(later, { 'second change' })
+    pause_blob_read('HEAD:z.txt')
+
+    local win = api.nvim_get_current_win()
+    open_patch()
+    helpers.expectf(function()
+      eq(true, exec_lua('return _G.resume_read ~= nil'))
+    end)
+    local buf = api.nvim_get_current_buf()
+    exec_lua(function()
+      local diff = require('gitsigns.git.diff')
+      local read = diff.read
+      diff.read = function()
+        diff.read = read
+        error('Refresh read failed', 0)
+      end
+    end)
+
+    helpers.feed('R')
+    helpers.expectf(function()
+      eq(win, api.nvim_get_current_win())
+      eq(buf, api.nvim_get_current_buf())
+      eq({ 'Could not refresh patch' }, api.nvim_buf_get_lines(buf, 0, -1, true))
+    end)
+
+    exec_lua('_G.resume_read()')
+    helpers.feed('R')
+    expect_patch_file('  z.txt', buf)
+    eq(buf, api.nvim_get_current_buf())
+  end)
+
+  it('stages and unstages added and deleted files from the patch', function()
+    local new = 'new [file].txt'
+    helpers.write_to_file(helpers.scratch .. '/' .. new, { 'new content' })
+    helpers.fn.delete(helpers.test_file)
+
+    open_patch()
+    expect_patch_file('  ' .. new)
+    select_file(new)
+    eq('new content', api.nvim_get_current_line())
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      eq({ 'new content' }, git_output('show', ':' .. new))
+    end)
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      eq({}, git_output('--literal-pathspecs', 'ls-files', '--', new))
+    end)
+
+    select_file('dummy.txt')
+    eq('original', api.nvim_get_current_line())
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      eq({}, git_output('ls-files', '--', 'dummy.txt'))
+    end)
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      eq({ 'original' }, git_output('show', ':dummy.txt'))
+    end)
+  end)
+
+  it('holds the Git index lock from hunk validation through the write', function()
+    helpers.write_to_file(helpers.test_file, { 'reviewed change' })
+    helpers.write_to_file(helpers.scratch .. '/other.txt', { 'already staged' })
+    git('add', 'other.txt')
+    open_patch()
+    expect_patch_file('  other.txt  ·  Staged')
+
+    exec_lua(function(file)
+      local Repo = require('gitsigns.git.repo')
+      local update_index = Repo.update_index
+      Repo.update_index = function(self, ...)
+        Repo.update_index = update_index
+
+        -- Another Git process tries to stage the same file after validation.
+        local saved = vim.fn.readfile(file, 'b')
+        vim.fn.writefile({ 'concurrent change' }, file)
+        _G.concurrent_add = vim.system({ 'git', '-C', self.toplevel, 'add', '--', file }):wait()
+        vim.fn.writefile(saved, file, 'b')
+        return update_index(self, ...)
+      end
+    end, helpers.test_file)
+
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      eq({ 'reviewed change' }, git_output('show', ':dummy.txt'))
+      eq({ 'already staged' }, git_output('show', ':other.txt'))
+      local attempted = exec_lua('return _G.concurrent_add')
+      eq(true, attempted.code ~= 0)
+      eq(true, attempted.stderr:find('index.lock', 1, true) ~= nil, attempted.stderr)
+    end)
+    git('add', 'dummy.txt')
+  end)
+
+  it('stages an intent-to-add patch hunk and restores the entry when unstaged', function()
+    local path, other = 'intent[1].txt', 'intent1.txt'
+    helpers.write_to_file(helpers.scratch .. '/' .. path, { 'new content' })
+    helpers.write_to_file(helpers.scratch .. '/' .. other, { 'other content' })
+    git('--literal-pathspecs', 'add', '--intent-to-add', '--chmod=+x', '--', path, other)
+    local before = git_output('ls-files', '--stage')
+
+    open_patch()
+    expect_patch_file('  ' .. path)
+    select_file(path)
+    eq('new content', api.nvim_get_current_line())
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      eq({ 'new content' }, git_output('show', ':' .. path))
+    end)
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      eq(before, git_output('ls-files', '--stage'))
+      eq(
+        { ' A ' .. path },
+        git_output('--literal-pathspecs', 'status', '--porcelain=v1', '--', path)
+      )
+    end)
+  end)
+
+  it('rejects a patch snapshot whose empty index blob became intent-to-add', function()
+    local path = 'empty.txt'
+    helpers.write_to_file(helpers.scratch .. '/' .. path, {})
+    git('add', '--', path)
+    helpers.write_to_file(helpers.scratch .. '/' .. path, { 'reviewed content' })
+
+    open_patch()
+    expect_patch_file('  empty.txt  ·  Staged')
+    select_file(path, nil, 'Unstaged')
+    eq('reviewed content', api.nvim_get_current_line())
+    local before = git_output('ls-files', '--stage', '--', path)
+    git('reset', 'HEAD', '--', path)
+    git('add', '--intent-to-add', '--', path)
+    eq(before, git_output('ls-files', '--stage', '--', path))
+
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      local messages = api.nvim_exec2('messages', { output = true }).output
+      assert(messages:find('Press R to refresh', 1, true), messages)
+      eq({ ' A ' .. path }, git_output('status', '--porcelain=v1', '--', path))
+    end)
+  end)
+
+  it('rejects a stale patch hunk until the review is refreshed', function()
+    helpers.write_to_file(helpers.test_file, { 'old change' })
+    open_patch()
+    helpers.write_to_file(helpers.test_file, { 'new change' })
+
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      local messages = api.nvim_exec2('messages', { output = true }).output
+      eq(true, messages:find('Press R to refresh', 1, true) ~= nil, messages)
+      eq({ 'original' }, git_output('show', ':dummy.txt'))
+    end)
+    helpers.feed('R')
+    helpers.expectf(function()
+      eq(true, vim.tbl_contains(api.nvim_buf_get_lines(0, 0, -1, true), 'new change'))
+    end)
+    helpers.feed(']c')
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      eq({ 'new change' }, git_output('show', ':dummy.txt'))
+    end)
+  end)
+
+  for _, layout in ipairs({ 'unified', 'split' }) do
+    it('toggles selected replacements and deletions in a ' .. layout .. ' patch', function()
+      local original = { 'context', 'old first', 'old second', 'removed line', 'tail' }
+      helpers.write_to_file(helpers.test_file, original)
+      git('commit', '-am', 'Track the original lines')
+      helpers.write_to_file(helpers.test_file, { 'context', 'new first', 'new second', 'tail' })
+
+      open_patch('--diff=' .. layout)
+      local right = api.nvim_get_current_win()
+      local before = api.nvim_buf_get_lines(0, 0, -1, true)
+      local changed = assert(helpers.fn.search('^new second$', 'nw'))
+      api.nvim_command(('%d,%dGitsigns stage_hunk'):format(changed, changed))
+      helpers.expectf(function()
+        eq(
+          { 'context', 'old first', 'new second', 'removed line', 'tail' },
+          git_output('show', ':dummy.txt')
+        )
+        eq(before, api.nvim_buf_get_lines(0, 0, -1, true))
+      end)
+
+      if layout == 'split' then
+        api.nvim_set_current_win(other_patch_win(right))
+      end
+      local deleted = assert(helpers.fn.search('^removed line$', 'nw'))
+      local deleted_buf = api.nvim_get_current_buf()
+      if layout == 'split' then
+        -- The filler row on the right selects the deletion on the left.
+        api.nvim_set_current_win(right)
+        eq({ '' }, api.nvim_buf_get_lines(0, deleted - 1, deleted, true))
+      end
+      api.nvim_command(('%d,%dGitsigns stage_hunk'):format(deleted, deleted))
+      helpers.expectf(function()
+        eq({ 'context', 'old first', 'new second', 'tail' }, git_output('show', ':dummy.txt'))
+        local marks = api.nvim_buf_get_extmarks(
+          deleted_buf,
+          -1,
+          { deleted - 1, 0 },
+          { deleted - 1, -1 },
+          { details = true }
+        )
+        eq(
+          true,
+          vim.tbl_contains(
+            vim.tbl_map(function(mark)
+              return mark[4].sign_hl_group or ''
+            end, marks),
+            'GitSignsStagedDelete'
+          )
+        )
+      end)
+
+      api.nvim_set_current_win(right)
+      api.nvim_command(('%d,%dGitsigns stage_hunk'):format(changed, changed))
+      helpers.expectf(function()
+        eq({ 'context', 'old first', 'old second', 'tail' }, git_output('show', ':dummy.txt'))
+      end)
+    end)
+  end
+
+  it('stages contiguous line-matched patch hunks only in greedy mode', function()
+    local original = {
+      'context',
+      'colour = blue',
+      'leave everything in this line',
+      'flavour = cherry',
+      'end',
+      'separate line',
+    }
+    local changed = {
+      'context',
+      'new heading',
+      'colour = green',
+      'flavour = apple',
+      'end',
+      'separate change',
+    }
+    helpers.write_to_file(helpers.test_file, original)
+    git('commit', '-am', 'Track the original lines')
+    helpers.write_to_file(helpers.test_file, changed)
+    exec_lua(function()
+      require('gitsigns.config').config.diff_opts.linematch = 60
+    end)
+
+    open_patch()
+    local row = helpers.fn.search('^colour = green$', 'nw')
+    api.nvim_win_set_cursor(0, { row, 0 })
+    exec_lua(function()
+      require('gitsigns').stage_hunk(nil, { greedy = false })
+    end)
+    local partial = vim.deepcopy(original)
+    partial[2] = 'colour = green'
+    helpers.expectf(function()
+      eq(partial, git_output('show', ':dummy.txt'))
+    end)
+
+    api.nvim_command('Gitsigns stage_hunk')
+    local all_contiguous = vim.deepcopy(changed)
+    all_contiguous[6] = original[6]
+    helpers.expectf(function()
+      eq(all_contiguous, git_output('show', ':dummy.txt'))
+    end)
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      eq(original, git_output('show', ':dummy.txt'))
+    end)
+  end)
+
+  it('stages a range across hunks within one patch file', function()
+    local original = vim.tbl_map(tostring, helpers.fn.range(1, 40))
+    helpers.write_to_file(helpers.test_file, original)
+    git('commit', '-am', 'Track lines for two hunks')
+    local changed = vim.deepcopy(original)
+    changed[2], changed[38] = 'first change', 'last change'
+    helpers.write_to_file(helpers.test_file, changed)
+    helpers.write_to_file(helpers.scratch .. '/second.txt', { 'second change' })
+
+    open_patch()
+    local first = expect_patch_file('  dummy.txt')
+    local second = expect_patch_file('  second.txt')
+    api.nvim_command(('%d,%dGitsigns stage_hunk'):format(first, second))
+    helpers.expectf(function()
+      local messages = api.nvim_exec2('messages', { output = true }).output
+      eq(true, messages:find('Select lines in one patch file section', 1, true) ~= nil, messages)
+      eq(original, git_output('show', ':dummy.txt'))
+      eq({}, git_output('ls-files', '--', 'second.txt'))
+    end)
+
+    local start = helpers.fn.search('^first change$', 'nw')
+    local finish = helpers.fn.search('^last change$', 'nw')
+    api.nvim_command(('%d,%dGitsigns stage_hunk'):format(start, finish))
+    helpers.expectf(function()
+      eq(changed, git_output('show', ':dummy.txt'))
+      eq({}, git_output('ls-files', '--', 'second.txt'))
+    end)
+  end)
+
+  it('stages the remaining reviewed hunks for the file under the cursor', function()
+    local original = vim.tbl_map(tostring, helpers.fn.range(1, 40))
+    helpers.write_to_file(helpers.test_file, original)
+    git('commit', '-am', 'Track lines for several hunks')
+
+    local index = vim.deepcopy(original)
+    index[20] = 'already staged'
+    helpers.write_to_file(helpers.test_file, index)
+    git('add', 'dummy.txt')
+
+    local reviewed = vim.deepcopy(index)
+    reviewed[2], reviewed[3], reviewed[38] = 'first change', 'second change', 'last change'
+    helpers.write_to_file(helpers.test_file, reviewed)
+    helpers.write_to_file(helpers.scratch .. '/other.txt', { 'other file change' })
+
+    open_patch()
+    expect_patch_file('  dummy.txt  ·  Staged')
+    local row = helpers.fn.search('^first change$', 'nw')
+    api.nvim_command(('%d,%dGitsigns stage_hunk'):format(row, row))
+    index[2] = reviewed[2]
+    helpers.expectf(function()
+      eq(index, git_output('show', ':dummy.txt'))
+    end)
+
+    select_file('dummy.txt', nil, 'Staged')
+    local before = api.nvim_buf_get_lines(0, 0, -1, true)
+    local cursor = api.nvim_win_get_cursor(0)
+    api.nvim_command('Gitsigns stage_buffer')
+    helpers.expectf(function()
+      eq(reviewed, git_output('show', ':dummy.txt'))
+      eq({}, git_output('ls-files', '--', 'other.txt'))
+    end)
+    eq(before, api.nvim_buf_get_lines(0, 0, -1, true))
+    eq(cursor, api.nvim_win_get_cursor(0))
+
+    api.nvim_command('Gitsigns stage_buffer')
+    helpers.expectf(function()
+      local messages = api.nvim_exec2('messages', { output = true }).output
+      eq(true, messages:find('No unstaged hunks in this file', 1, true) ~= nil, messages)
+      eq(reviewed, git_output('show', ':dummy.txt'))
+    end)
+
+    -- Restage the saved hunk after an unreviewed worktree edit.
+    api.nvim_win_set_cursor(0, { helpers.fn.search('^already staged$', 'nw'), 0 })
+    api.nvim_command('Gitsigns stage_hunk')
+    local unstaged = vim.deepcopy(reviewed)
+    unstaged[20] = original[20]
+    helpers.expectf(function()
+      eq(unstaged, git_output('show', ':dummy.txt'))
+    end)
+
+    local working = vim.deepcopy(reviewed)
+    working[38] = 'unreviewed change'
+    helpers.write_to_file(helpers.test_file, working)
+    select_file('dummy.txt', nil, 'Unstaged')
+    api.nvim_command('Gitsigns stage_buffer')
+    helpers.expectf(function()
+      eq(reviewed, git_output('show', ':dummy.txt'))
+    end)
+  end)
+
+  it('refreshes before toggling overlapping staged and unstaged patch hunks', function()
+    helpers.write_to_file(helpers.test_file, { 'index change' })
+    git('add', 'dummy.txt')
+    helpers.write_to_file(helpers.test_file, { 'working change' })
+
+    open_patch()
+    expect_patch_file('  dummy.txt  ·  Staged')
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      eq({ 'working change' }, git_output('show', ':dummy.txt'))
+    end)
+
+    select_file('dummy.txt', nil, 'Staged')
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      local messages = api.nvim_exec2('messages', { output = true }).output
+      eq(true, messages:find('Patch hunks overlap in the index', 1, true) ~= nil, messages)
+      eq({ 'working change' }, git_output('show', ':dummy.txt'))
+    end)
+    helpers.feed('R')
+    helpers.expectf(function()
+      local lines = api.nvim_buf_get_lines(0, 0, -1, true)
+      eq(true, vim.tbl_contains(lines, 'working change'))
+      eq(false, vim.tbl_contains(lines, 'index change'))
+    end)
+    api.nvim_command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      eq({ 'original' }, git_output('show', ':dummy.txt'))
+    end)
+  end)
+
   it('restores the startup window when the patch sidebar fails to open', function()
     helpers.write_to_file(helpers.test_file, { 'changed' })
     local tab = api.nvim_get_current_tabpage()
@@ -533,6 +1159,41 @@ describe('diff panel', function()
     git('add', 'dummy.txt')
     open_patch()
     expect_patch_file('  dummy.txt  ·  Staged  ·  mode 100644 → 100755')
+  end)
+
+  it('stages a new executable from the patch using core.filemode', function()
+    if helpers.fn.has('win32') == 1 then
+      helpers.pending('requires executable file mode support')
+    end
+
+    local path = 'script.sh'
+    helpers.write_to_file(helpers.scratch .. '/' .. path, { '#!/bin/sh', 'echo hello' })
+    assert(vim.uv.fs_chmod(helpers.scratch .. '/' .. path, tonumber('755', 8)))
+
+    for _, trust_file_mode in ipairs({ true, false }) do
+      git('config', 'core.filemode', tostring(trust_file_mode))
+      exec_lua(function()
+        local opened = false
+        require('gitsigns').diff(nil, nil, { patch = true }, function(err)
+          assert(not err, err)
+          opened = true
+        end)
+        assert(vim.wait(5000, function()
+          return opened
+        end))
+      end)
+
+      api.nvim_win_set_cursor(0, { helpers.fn.search('^#!/bin/sh$', 'nw'), 0 })
+      api.nvim_command('Gitsigns stage_hunk')
+      helpers.expectf(function()
+        local mode = trust_file_mode and '100755' or '100644'
+        local entry = assert(git_output('ls-files', '--stage', '--', path)[1])
+        eq(mode, entry:match('^%d+'))
+        eq({ '#!/bin/sh', 'echo hello' }, git_output('show', ':' .. path))
+      end)
+      helpers.feed('q')
+      git('update-index', '--force-remove', '--', path)
+    end
   end)
 
   it('shows patch keys from unified and split patch buffers', function()
@@ -1592,37 +2253,55 @@ describe('diff panel', function()
     eq('last change', api.nvim_get_current_line())
   end)
 
-  it('cleans up a patch closed while reading another file', function()
-    local later = helpers.scratch .. '/z.txt'
-    helpers.write_to_file(later, { 'later' })
-    git('add', 'z.txt')
-    git('commit', '-m', 'Track the second file')
-    helpers.write_to_file(helpers.test_file, { 'first change' })
-    helpers.write_to_file(later, { 'second change' })
-    pause_blob_read('HEAD:z.txt')
+  for _, load in ipairs({ 'initial load', 'refresh' }) do
+    it('cleans up a split patch closed during ' .. load, function()
+      local later = helpers.scratch .. '/z.txt'
+      helpers.write_to_file(later, { 'later' })
+      git('add', 'z.txt')
+      git('commit', '-m', 'Track the second file')
+      helpers.write_to_file(helpers.test_file, { 'first change' })
+      helpers.write_to_file(later, { 'second change' })
 
-    exec_lua(function()
-      require('gitsigns').diff(nil, nil, { patch = true }, function(err)
-        assert(not err, err)
-        _G.patch_done = true
+      if load == 'initial load' then
+        pause_blob_read('HEAD:z.txt')
+      end
+      exec_lua(function()
+        require('gitsigns').diff(nil, nil, { patch = true, diff = 'split' }, function(err)
+          assert(not err, err)
+          _G.patch_done = true
+        end)
+      end)
+
+      if load == 'refresh' then
+        helpers.expectf(function()
+          eq(true, exec_lua('return _G.patch_done == true'))
+        end)
+        pause_blob_read('HEAD:z.txt')
+        helpers.feed('R')
+      end
+      helpers.expectf(function()
+        eq(true, exec_lua('return _G.resume_read ~= nil'))
+        eq('gitsigns-patch', exec_lua('return vim.bo.filetype'))
+      end)
+
+      local right = api.nvim_get_current_win()
+      local buf = api.nvim_win_get_buf(right)
+      local old = api.nvim_win_get_buf(other_patch_win(right))
+      helpers.feed('q')
+      exec_lua('_G.resume_read()')
+      helpers.expectf(function()
+        eq(0, exec_lua('return _G.paused_blob_repo._refs'))
+        eq(true, exec_lua('return _G.patch_done == true'))
+        eq('', api.nvim_buf_get_name(0))
+        eq(1, #api.nvim_list_tabpages())
+        eq(false, api.nvim_buf_is_valid(buf))
+        eq(false, api.nvim_buf_is_valid(old))
+        for _, remaining in ipairs(api.nvim_list_bufs()) do
+          eq(false, vim.startswith(api.nvim_buf_get_name(remaining), 'gitsigns-patch://'))
+        end
       end)
     end)
-    helpers.expectf(function()
-      eq(true, exec_lua('return _G.resume_read ~= nil'))
-      eq('gitsigns-patch', exec_lua('return vim.bo.filetype'))
-    end)
-
-    helpers.feed('q')
-    exec_lua('_G.resume_read()')
-    helpers.expectf(function()
-      eq(true, exec_lua('return _G.patch_done == true'))
-      eq('', api.nvim_buf_get_name(0))
-      eq(1, #api.nvim_list_tabpages())
-      for _, buf in ipairs(api.nvim_list_bufs()) do
-        eq(false, vim.startswith(api.nvim_buf_get_name(buf), 'gitsigns-patch://'))
-      end
-    end)
-  end)
+  end
 
   it('uses the requested revision comparison in the patch view', function()
     helpers.write_to_file(helpers.test_file, { 'committed' })

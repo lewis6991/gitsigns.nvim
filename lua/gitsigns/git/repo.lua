@@ -28,6 +28,8 @@ local uv = vim.uv
 --- @field head_oid? string
 --- @field head_ref? string
 --- @field commondir string
+--- @field private _empty_blob? string
+--- @field private _empty_tree? string
 local M = {}
 
 --- @type table<string,Gitsigns.Repo?>
@@ -328,6 +330,68 @@ function M:lock(fn)
   return self._lock:with(fn)
 end
 
+--- Hold Git's index lock while checking the current index and editing a copy.
+--- @async
+--- @param repo Gitsigns.Repo
+--- @param edit async fun(env: table<string, string>): boolean
+--- @return boolean
+local function edit_index(repo, edit)
+  local lines, err, code = repo:command({ 'rev-parse', '--git-path', 'index' }, {
+    ignore_error = true,
+  })
+  assert(code == 0 and lines[1], err or 'Unable to locate the Git index')
+  local path = table.concat(lines, '\n')
+  if not Path.is_abs(path) then
+    path = vim.fs.joinpath(repo.toplevel, path)
+  end
+  path = util.cygpath(path)
+
+  -- Git follows a symlink before creating its lock next to the index.
+  local stat = uv.fs_lstat(path)
+  if stat and stat.type == 'link' then
+    path = assert(uv.fs_realpath(path))
+  end
+  local lock_path = path .. '.lock'
+  local lock = assert(uv.fs_open(lock_path, 'wx', 438)) -- 0666 before umask
+  local copy --- @type string?
+
+  local ok, updated = pcall(function()
+    assert(uv.fs_close(lock))
+    local fd, filename = uv.fs_mkstemp(path .. '.gitsigns.XXXXXX')
+    assert(fd, filename)
+    copy = filename
+    assert(uv.fs_close(fd))
+
+    local exists, stat_err, stat_code = uv.fs_stat(path)
+    if exists then
+      assert(uv.fs_copyfile(path, copy))
+    else
+      assert(stat_code == 'ENOENT', stat_err)
+      -- Git treats an absent index as empty. A zero-byte index is invalid.
+      assert(uv.fs_unlink(copy))
+    end
+
+    if edit({ GIT_INDEX_FILE = copy }) then
+      assert(uv.fs_rename(copy, lock_path))
+      assert(uv.fs_rename(lock_path, path))
+      return true
+    end
+    return false
+  end)
+
+  if not ok or not updated then
+    if copy then
+      uv.fs_unlink(copy)
+      uv.fs_unlink(copy .. '.lock')
+    end
+    uv.fs_unlink(lock_path)
+  end
+  if not ok then
+    error(updated, 0)
+  end
+  return updated == true
+end
+
 --- Run git command the with the objects gitdir and toplevel
 --- @async
 --- @param args table<any,any>
@@ -350,6 +414,43 @@ function M:command(args, spec)
   vim.list_extend(args0, args)
 
   return git_command(args0, spec)
+end
+
+--- @async
+--- @return boolean
+function M:trust_file_mode()
+  local lines, err, code = self:command({ 'config', '--bool', '--get', 'core.filemode' }, {
+    ignore_error = true,
+  })
+  assert(code == 0 or code == 1, err or 'Unable to read core.filemode')
+  return code == 1 or lines[1] == 'true'
+end
+
+--- @async
+--- @param repo Gitsigns.Repo
+--- @param kind 'blob'|'tree'
+--- @return string
+local function empty_object(repo, kind)
+  local lines, err, code = repo:command({ 'hash-object', '-t', kind, '--stdin' }, {
+    stdin = '',
+    ignore_error = true,
+  })
+  assert(code == 0, err or 'Unable to hash empty ' .. kind)
+  return assert(lines[1])
+end
+
+--- @async
+--- @return string
+function M:empty_blob()
+  self._empty_blob = self._empty_blob or empty_object(self, 'blob')
+  return self._empty_blob
+end
+
+--- @async
+--- @return string
+function M:empty_tree()
+  self._empty_tree = self._empty_tree or empty_object(self, 'tree')
+  return self._empty_tree
 end
 
 --- @async
@@ -946,6 +1047,7 @@ function M:ls_files(file)
   -- files.
   local results, stderr, code = self:command(
     util.flatten({
+      '--literal-pathspecs',
       'ls-files',
       '--stage',
       '--others',
@@ -1061,34 +1163,142 @@ function M:file_info(file, revision)
 end
 
 --- @async
---- @param mode_bits string
---- @param object string
+--- @param mode_bits string? Required when writing an object.
+--- @param object string? Remove the index entry when nil.
 --- @param path string
 --- @param add? boolean
+--- @param env? table<string, string>
 --- @return string? err
-function M:update_index(mode_bits, object, path, add)
-  local _, err, code = self:command(
-    util.flatten({
-      'update-index',
-      add and '--add',
-      '--cacheinfo',
-      ('%s,%s,%s'):format(mode_bits, object, path),
-    }),
-    { ignore_error = true }
-  )
+function M:update_index(mode_bits, object, path, add, env)
+  local args = object
+      and util.flatten({
+        'update-index',
+        add and '--add',
+        '--cacheinfo',
+        ('%s,%s,%s'):format(assert(mode_bits), object, path),
+      })
+    or { 'update-index', '--force-remove', '--', path }
+  local _, err, code = self:command(args, { ignore_error = true, env = env })
   if code ~= 0 then
     return err or 'Unable to update the index'
   end
 end
 
+--- @class (exact) Gitsigns.IndexEntry
+--- @field kind 'absent'|'blob'|'intent_to_add'
+--- @field oid? string
+--- @field mode? string
+
+--- @async
+--- @param repo Gitsigns.Repo
+--- @param path string
+--- @param oid string
+--- @param env? table<string, string>
+--- @return boolean
+local function is_intent_to_add(repo, path, oid, env)
+  -- Intent-to-add entries store the empty blob. Comparing the index with
+  -- an empty tree exposes any real entry, even when its worktree file is gone.
+  if oid ~= repo:empty_blob() then
+    return false
+  end
+  local _, err, code = repo:command({
+    '--literal-pathspecs',
+    'diff',
+    '--cached',
+    '--no-ext-diff',
+    '--quiet',
+    '--ita-invisible-in-index',
+    repo:empty_tree(),
+    '--',
+    path,
+  }, { ignore_error = true, env = env })
+  assert(code == 0 or code == 1, err or 'Unable to check intent-to-add status')
+  return code == 0
+end
+
+--- @async
+--- @param path string
+--- @param env? table<string, string>
+--- @return Gitsigns.IndexEntry? entry Nil for an unmerged path.
+function M:index_entry(path, env)
+  local lines, err, code = self:command({
+    '--literal-pathspecs',
+    'ls-files',
+    '--stage',
+    '-z',
+    '--',
+    path,
+  }, { text = false, ignore_error = true, env = env })
+  assert(code == 0, err or 'Unable to read the index entry')
+
+  for record in table.concat(lines, '\n'):gmatch('[^%z]+') do
+    local mode, oid, stage, file = record:match('^(%d+) (%x+) (%d)\t(.*)$')
+    if file == path then
+      if stage == '0' then
+        local kind = is_intent_to_add(self, path, assert(oid), env) and 'intent_to_add' or 'blob'
+        return { kind = kind, oid = oid, mode = mode }
+      end
+      return
+    end
+  end
+  return { kind = 'absent' }
+end
+
+--- Validate and replace one entry while holding Git's index lock.
+--- @async
+--- @param path string
+--- @param expected Gitsigns.IndexEntry
+--- @param replacement Gitsigns.IndexEntry
+--- @param validate? async fun(): string? Check a caller precondition before writing.
+--- @return boolean updated
+--- @return string? err Nil when the expected entry no longer matches.
+function M:replace_index_entry(path, expected, replacement, validate)
+  local ok, updated = pcall(edit_index, self, function(env)
+    local current = self:index_entry(path, env)
+    if not current or not vim.deep_equal(current, expected) then
+      return false
+    end
+
+    local failure = validate and validate()
+    if failure then
+      error(failure, 0)
+    end
+    local oid = replacement.kind == 'blob' and assert(replacement.oid) or nil
+    local write_err = self:update_index(replacement.mode, oid, path, current.kind == 'absent', env)
+    assert(not write_err, write_err)
+    if replacement.kind == 'intent_to_add' then
+      local chmod = replacement.mode == '100755' and '+x' or '-x'
+      local _, err, code = self:command({
+        '--literal-pathspecs',
+        'add',
+        '--intent-to-add',
+        '--force',
+        '--chmod=' .. chmod,
+        '--',
+        path,
+      }, { ignore_error = true, env = env })
+      assert(code == 0, err or 'Unable to restore intent-to-add entry')
+    end
+    return true
+  end)
+  if not ok then
+    return false, tostring(updated)
+  end
+  return updated
+end
+
 --- @async
 --- @param path? string Apply clean filters for this path when given.
 --- @param lines string[]
+--- @param encoding? string Encode UTF-8 lines with this file encoding before cleaning.
 --- @return string? object, string? err
-function M:hash_object(path, lines)
+function M:hash_object(path, lines, encoding)
   -- Concatenate the lines into a single string to ensure EOL
   -- is respected
   local text = table.concat(lines, '\n')
+  if encoding and encoding ~= '' then
+    text = util.iconv(text, 'utf-8', encoding)
+  end
   local filter, err, commands
   if path then
     filter, err, commands = self:get_filter(path)

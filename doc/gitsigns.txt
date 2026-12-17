@@ -217,10 +217,15 @@ diff({revision}, {paths}, {opts}, {callback})                     *gitsigns.diff
     `diff` option to the layout name. `--unified` and `{ unified = true }`
     also select the unified layout.
 
+    Patch view ~
+
     Use `--patch` to append all file diffs into a single buffer, similar to the
-    output of `git diff` or tools such as `delta`. By default, it shows
-    unstaged changes, then staged changes. Partially staged files appear in both
-    sections.
+    output of `git diff` or tools such as `delta`. By default, the patch shows
+    unstaged changes first. Partially staged files appear in both sections.
+
+    In a working-tree patch, use |gitsigns.stage_hunk()| and
+    |gitsigns.stage_buffer()| to stage changes as you review them. The signs
+    update in place so you can keep reading the same patch.
 
     • `--diff=unified` / `--diff=split`: layout (default: unified).
     • `]f` / `[f`: next / previous file.
@@ -228,6 +233,8 @@ diff({revision}, {paths}, {opts}, {callback})                     *gitsigns.diff
     • `za` on a file header: toggle its fold.
     • `<CR>` in the sidebar: jump to the file; `<S-CR>` keeps sidebar focus.
     • `<CR>` on a header or code line: open the full file diff in a new tab.
+    • Press `R` in the patch or sidebar to start or restart a refresh from
+    Git.
     • `q`: return to the review or close it.
 
     Panel keys ~
@@ -621,7 +628,8 @@ reset_buffer_index({callback})                 *gitsigns.reset_buffer_index()*
         {callback} (`(fun(err: string?))?`)
 
 stage_buffer({callback})                             *gitsigns.stage_buffer()*
-    Stage all hunks in current buffer.
+    Stage all unstaged hunks for the current file. In a working-tree patch,
+    this is the file under the cursor in either section. See |gitsigns.diff()|.
 
     Attributes: ~
         {async}
@@ -666,11 +674,14 @@ reset_hunk({range}, {opts}, {callback})                *gitsigns.reset_hunk()*
         {callback} (`(fun(err: string?))?`)
 
 stage_hunk({range}, {opts}, {callback})                *gitsigns.stage_hunk()*
-    Stage the hunk at the cursor position, or all lines in the
-    given range. If {range} is provided, all lines in the given
-    range are staged. This supports partial-hunks, meaning if a
-    range only includes a portion of a particular hunk, only the
-    lines within the range will be staged.
+    Stage the hunk under the cursor, or unstage it if it is already staged.
+    Pass {range} to operate on selected lines, including part of a hunk.
+
+    In a working-tree patch (see |gitsigns.diff()|), keep the range within one
+    file's Staged or Unstaged section. When a hunk replaces lines, selecting
+    either side of a replacement selects the matching pair.
+    At the cursor, greedy staging groups contiguous changes split by
+    `linematch`.
 
     Attributes: ~
         {async}

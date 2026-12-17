@@ -3,13 +3,18 @@ local fn = vim.fn
 local async = require('gitsigns.async')
 local config = require('gitsigns.config').config
 local CurrentLineBlame = require('gitsigns.current_line_blame')
+local BackingDiff = require('gitsigns.actions.diff_patch.backing_diff')
 local DiffBuffers = require('gitsigns.diff_buffers')
 local DiffInt = require('gitsigns.diff_int')
+local Git = require('gitsigns.git')
+local git_diff = require('gitsigns.git.diff')
 local Sources = require('gitsigns.diff_sources')
 local FileTree = require('gitsigns.file_tree')
 local Hunks = require('gitsigns.hunks')
 local Navigation = require('gitsigns.navigation')
+local message = require('gitsigns.message')
 local Signs = require('gitsigns.sign_renderer')
+local Staging = require('gitsigns.actions.diff_patch.stage')
 local Capture = require('gitsigns.render.capture')
 local Overlay = require('gitsigns.render.overlay')
 local util = require('gitsigns.util')
@@ -26,6 +31,7 @@ local M = {}
 --- @field first_change? integer                            Line to open from the file header.
 --- @field contents?     string[]                           Original file bytes for blame of uncommitted lines.
 --- @field filter?       string                             Checkout filter used to read these lines.
+--- @field encoding?     string
 --- @field blame?        table<integer, Gitsigns.BlameInfo>
 --- @field blame_opts?   Gitsigns.BlameOpts
 --- @field blame_head?   string
@@ -40,7 +46,9 @@ local M = {}
 --- @field key            string               File tree key.
 --- @field old            Gitsigns.PatchSource
 --- @field new            Gitsigns.PatchSource
---- @field staged         boolean?
+--- @field staged         boolean              Whether this section showed staged changes when loaded.
+--- @field hunks          Gitsigns.PatchHunk[]
+--- @field index?         Gitsigns.PatchIndex
 --- @field section_label? Gitsigns.PatchLabel
 --- @field error?         string
 
@@ -55,14 +63,13 @@ local M = {}
 --- @class Gitsigns.PatchContent
 --- @field old             Gitsigns.PatchCapture
 --- @field new             Gitsigns.PatchCapture
---- @field hunks           Gitsigns.Hunk.Hunk[]
 --- @field alignment_opts? Gitsigns.DiffOpts
 
 --- @class Gitsigns.PatchSection
 --- @field file     Gitsigns.PatchFile
 --- @field content? Gitsigns.PatchContent Nil for binary files and read errors.
 
---- @class Gitsigns.PatchRow
+--- @class Gitsigns.PatchViewRow
 --- @field file?    Gitsigns.PatchFile
 --- @field source?  Gitsigns.PatchSource
 --- @field lnum?    integer
@@ -71,21 +78,25 @@ local M = {}
 --- @field header?  boolean              First row of a file.
 --- @field section? Gitsigns.PatchLabel
 --- @field filler?  boolean
+--- @field hunk?    Gitsigns.PatchHunk
+--- @field hunk_offset? integer Aligned line within the hunk, including split filler.
 --- @field no_nl_at_eof? true
 
+--- @class Gitsigns.PatchSign: Gitsigns.Sign
+--- @field offset integer
+
 --- @class Gitsigns.PatchHunk
---- @field start   integer
---- @field count   integer
---- @field staged? boolean
+--- @field range?  Gitsigns.NavigationRange Rows occupied after rendering.
+--- @field staged  Gitsigns.PatchStage
+--- @field file    Gitsigns.PatchFile
+--- @field diff    Gitsigns.Hunk.Hunk
+--- @field signs   table<integer, Gitsigns.PatchSign[]>
 
 --- @class Gitsigns.PatchPane
 --- @field buf             integer
 --- @field side?           'old' | 'new'                              Nil in unified view.
---- @field repo            Gitsigns.Repo
---- @field rows            Gitsigns.PatchRow[]
---- @field hunks           Gitsigns.PatchHunk[]
---- @field headers         integer[]                                  Ordered file headers shared by both panes.
---- @field folds           [integer, integer][]                       Ranges shared by both panes in a split.
+--- @field view            Gitsigns.PatchView
+--- @field rows            Gitsigns.PatchViewRow[]
 --- @field closed?         table<integer, boolean>                    Visible fold states from the last redraw.
 --- @field win?            integer
 --- @field peer?           Gitsigns.PatchPane
@@ -125,14 +136,14 @@ end
 --- @return Gitsigns.NavigationRange[]
 local function navigation_ranges(pane, target, greedy)
   local hunks = {} --- @type Gitsigns.NavigationRange[]
-  for _, range in ipairs(pane.hunks) do
-    if target == 'all' or (target == 'staged') == (range.staged == true) then
-      local last = range.start + range.count - 1
+  for _, hunk in ipairs(pane.view.hunks) do
+    if target == 'all' or type(hunk.staged) == 'table' or (target == 'staged') == hunk.staged then
+      local range = assert(hunk.range)
       local previous = hunks[#hunks]
-      if greedy and previous and previous.last + 1 == range.start then
-        previous.last = last
+      if greedy and previous and previous.last + 1 == range.first then
+        previous.last = range.last
       else
-        hunks[#hunks + 1] = { first = range.start, last = last }
+        hunks[#hunks + 1] = { first = range.first, last = range.last }
       end
     end
   end
@@ -150,7 +161,7 @@ end
 --- Blame the saved source behind a visible review row.
 --- @async
 --- @param repo Gitsigns.Repo
---- @param row? Gitsigns.PatchRow
+--- @param row? Gitsigns.PatchViewRow
 --- @param opts Gitsigns.BlameOpts
 --- @return Gitsigns.BlameInfo?
 local function blame_row(repo, row, opts)
@@ -183,197 +194,9 @@ local function blame_row(repo, row, opts)
   return entries[lnum]
 end
 
---- Bind q only while a full-file comparison window is current.
---- @param buffers table<integer, integer> Window to backing buffer.
-local function bind_backing_quit(buffers)
-  local group =
-    api.nvim_create_augroup('gitsigns_patch_backing_' .. api.nvim_get_current_tabpage(), {})
-  local mapped, restore
-  local function enter()
-    local win = api.nvim_get_current_win()
-    if not restore and buffers[win] == api.nvim_get_current_buf() then
-      mapped = win
-      restore = util.temporary_normal_mapping('q', function()
-        vim.cmd.tabclose({ mods = { hide = true } })
-      end, 'Close full file diff')
-    end
-  end
-
-  local function leave()
-    if restore then
-      restore()
-      mapped, restore = nil, nil
-    end
-  end
-
-  api.nvim_create_autocmd({ 'WinEnter', 'BufEnter' }, { group = group, callback = enter })
-
-  api.nvim_create_autocmd({ 'WinLeave', 'BufLeave' }, {
-    group = group,
-    callback = function()
-      if api.nvim_get_current_win() == mapped then
-        leave()
-      end
-    end,
-  })
-
-  api.nvim_create_autocmd('WinClosed', {
-    group = group,
-    pattern = vim.tbl_map(tostring, vim.tbl_keys(buffers)),
-    callback = function(args)
-      local win = assert(tonumber(args.match)) --[[@as integer]]
-      if win == mapped then
-        leave()
-      end
-      buffers[win] = nil
-      if not next(buffers) then
-        api.nvim_del_augroup_by_id(group)
-      end
-    end,
-  })
-  enter()
-end
-
---- Follow a saved patch row through changes in the live backing buffer.
---- @param source Gitsigns.PatchSource
---- @param buf    integer
---- @param lnum   integer
---- @return integer
-local function backing_lnum(source, buf, lnum)
-  local lines = source.lines
-  local live = api.nvim_buf_get_lines(buf, 0, -1, false)
-  if not lines or #lines == 0 or vim.deep_equal(lines, live) then
-    return lnum
-  end
-
-  --- @diagnostic disable-next-line: deprecated
-  local diff = vim.text and vim.text.diff or vim.diff
-
-  local changes = diff(
-    table.concat(lines, '\n') .. '\n',
-    table.concat(live, '\n') .. '\n',
-    { result_type = 'indices' }
-  ) --[[@as Gitsigns.RawHunk[] ]]
-
-  local offset = 0
-  for _, change in ipairs(changes) do
-    local first, count, start, replacement = unpack(change)
-    if count == 0 then
-      if lnum <= first then
-        break
-      end
-    elseif lnum < first then
-      break
-    elseif lnum < first + count then
-      -- A removed line lands on the following line, subject to the buffer bounds.
-      return replacement == 0 and start + 1 or start + math.min(lnum - first, replacement - 1)
-    end
-    offset = offset + replacement - count
-  end
-  return lnum + offset
-end
-
---- Populate the new tab with the two sides of a native diff.
---- @param row    Gitsigns.PatchRow
---- @param file   Gitsigns.PatchFile
---- @param old    integer
---- @param new    integer
---- @param gutter table<string, string | boolean | integer>
-local function show_backing_diff(row, file, old, new, gutter)
-  local mods = { keepalt = true }
-  local right = api.nvim_get_current_win()
-  vim.bo.bufhidden = 'wipe'
-  vim.cmd.buffer({ args = { tostring(new) }, mods = mods })
-  util.open_buf(old, 'diffsplit', { vertical = true, split = 'aboveleft' })
-  local left = api.nvim_get_current_win()
-  api.nvim_set_current_win(right)
-  vim.cmd.diffupdate({ mods = mods })
-
-  for _, win in ipairs({ left, right }) do
-    for name, value in pairs(gutter) do
-      api.nvim_set_option_value(name, value, { win = win, scope = 'local' })
-    end
-    -- Start with the whole file visible. Native fold commands can close its context.
-    vim.wo[win].foldlevel = 99
-  end
-
-  local on_old = row.source == file.old
-    or (
-      not row.source and (file.new.kind == 'missing' or (file.new.lines and #file.new.lines == 0))
-    )
-  local win = on_old and left or right
-  local source = on_old and file.old or file.new
-  local buf = on_old and old or new
-  local lnum = backing_lnum(source, buf, row.lnum or source.first_change or 1)
-  api.nvim_set_current_win(win)
-  local count = api.nvim_buf_line_count(buf)
-  api.nvim_win_set_cursor(win, { math.max(1, math.min(lnum, count)), 0 })
-  vim.cmd.normal({ 'zz', bang = true })
-  bind_backing_quit({ [left] = old, [right] = new })
-end
-
---- @async
---- @param repo     Gitsigns.Repo
---- @param source   Gitsigns.PatchSource
---- @param retained Gitsigns.BufferHandle[]
---- @return integer?
-local function retain_backing_buffer(repo, source, retained)
-  local ref = DiffBuffers.open(repo, source, { follow_revision = true })
-  if ref then
-    retained[#retained + 1] = ref
-    return ref.buf
-  end
-end
-
---- Editable index buffers can reload through BufReadCmd when opened.
---- @param buf integer
---- @return boolean
-local function backing_buffer_available(buf)
-  return api.nvim_buf_is_loaded(buf)
-    or (api.nvim_buf_is_valid(buf) and vim.bo[buf].buftype == 'acwrite')
-end
-
---- @async
---- @param repo   Gitsigns.Repo
---- @param row    Gitsigns.PatchRow
---- @param gutter table<string, string | boolean | integer>
-local function open_backing_diff(repo, row, gutter)
-  local file = assert(row.file)
-  local win, buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
-  local lnum = api.nvim_win_get_cursor(win)[1]
-  local retained = {} --- @type Gitsigns.BufferHandle[]
-  local tab --- @type integer?
-
-  repo:ref()
-  local ok, err = pcall(function()
-    local old = retain_backing_buffer(repo, file.old, retained)
-    local new = old and retain_backing_buffer(repo, file.new, retained)
-    if
-      old
-      and new
-      and backing_buffer_available(old)
-      and backing_buffer_available(new)
-      and api.nvim_get_current_win() == win
-      and api.nvim_get_current_buf() == buf
-      and api.nvim_win_get_cursor(win)[1] == lnum
-    then
-      tab = FileTree.open_tab(true)
-      show_backing_diff(row, file, old, new, gutter)
-    end
-  end)
-  repo:unref()
-  for _, ref in ipairs(retained) do
-    ref:release()
-  end
-  if not ok then
-    FileTree.close_failed_tab(tab, win)
-    error(err, 0)
-  end
-end
-
---- @param rows     Gitsigns.PatchRow[]
---- @param old_rows Gitsigns.PatchRow[]?
---- @param row      Gitsigns.PatchRow
+--- @param rows     Gitsigns.PatchViewRow[]
+--- @param old_rows Gitsigns.PatchViewRow[]?
+--- @param row      Gitsigns.PatchViewRow
 local function append_shared_row(rows, old_rows, row)
   rows[#rows + 1] = row
   if old_rows then
@@ -381,34 +204,41 @@ local function append_shared_row(rows, old_rows, row)
   end
 end
 
---- @param rows    Gitsigns.PatchRow[]
+--- @param rows    Gitsigns.PatchViewRow[]
 --- @param file    Gitsigns.PatchFile
 --- @param capture Gitsigns.PatchCapture
 --- @param first   integer
 --- @param count   integer
 --- @param height? integer               Pad to this height when aligning split panes.
 --- @param hl?     string
-local function append_source_rows(rows, file, capture, first, count, height, hl)
+--- @param hunk?   Gitsigns.PatchHunk
+local function append_source_rows(rows, file, capture, first, count, height, hl, hunk)
   local source = capture.source
   for i = 0, (height or count) - 1 do
     local lnum = first + i
     local text = i < count and capture.lines[lnum]
+    local row --- @type Gitsigns.PatchViewRow?
     if text then
-      rows[#rows + 1] = { text = text, source = source, lnum = lnum, file = file, hl = hl }
-      capture.projected[lnum] = #rows
+      row = { text = text, source = source, lnum = lnum, hl = hl }
+      capture.projected[lnum] = #rows + 1
     elseif height then
-      rows[#rows + 1] = { text = '', file = file, filler = true, hl = 'DiffDelete' }
+      row = { text = '', filler = true, hl = 'DiffDelete' }
+    end
+    if row then
+      row.file = file
+      row.hunk = hunk
+      row.hunk_offset = hunk and i + 1 or nil
+      rows[#rows + 1] = row
     end
   end
 end
 
---- @param rows            Gitsigns.PatchRow[]
---- @param section         Gitsigns.PatchSection
---- @param projected_hunks Gitsigns.PatchHunk[]
---- @param old_rows?       Gitsigns.PatchRow[]
+--- @param rows      Gitsigns.PatchViewRow[]
+--- @param section   Gitsigns.PatchSection
+--- @param old_rows? Gitsigns.PatchViewRow[]
 --- @return integer header
 --- @return [integer, integer][] folds
-local function add_rows(rows, section, projected_hunks, old_rows)
+local function add_rows(rows, section, old_rows)
   local file = section.file
   if file.section_label then
     -- The section banner must stay outside the file fold.
@@ -431,19 +261,19 @@ local function add_rows(rows, section, projected_hunks, old_rows)
   local old_line, new_line = 1, 1
   --- @param old_count integer
   --- @param new_count integer
-  --- @param changed?  boolean
-  local function add_block(old_count, new_count, changed)
-    local old_hl = changed and 'DiffDelete' or nil
-    local new_hl = changed and (old_count == 0 and 'DiffAdd' or 'DiffChange') or nil
+  --- @param hunk?      Gitsigns.PatchHunk
+  local function add_block(old_count, new_count, hunk)
+    local old_hl = hunk and 'DiffDelete' or nil
+    local new_hl = hunk and (old_count == 0 and 'DiffAdd' or 'DiffChange') or nil
     if old_rows then
       local height = math.max(old_count, new_count)
-      append_source_rows(old_rows, file, content.old, old_line, old_count, height, old_hl)
-      append_source_rows(rows, file, content.new, new_line, new_count, height, new_hl)
+      append_source_rows(old_rows, file, content.old, old_line, old_count, height, old_hl, hunk)
+      append_source_rows(rows, file, content.new, new_line, new_count, height, new_hl, hunk)
     else
-      if changed then
-        append_source_rows(rows, file, content.old, old_line, old_count, nil, old_hl)
+      if hunk then
+        append_source_rows(rows, file, content.old, old_line, old_count, nil, old_hl, hunk)
       end
-      append_source_rows(rows, file, content.new, new_line, new_count, nil, new_hl)
+      append_source_rows(rows, file, content.new, new_line, new_count, nil, new_hl, hunk)
     end
     old_line, new_line = old_line + old_count, new_line + new_count
   end
@@ -479,8 +309,8 @@ local function add_rows(rows, section, projected_hunks, old_rows)
   local context = (tonumber(vim.o.diffopt:match('context:(%d+)')) or 6) --[[@as integer]]
   -- Keep the first content row outside context folds so it can toggle the file fold.
   local fold_start = header + 1
-  for _, hunk in ipairs(content.hunks) do
-    local added, removed = hunk.added, hunk.removed
+  for _, hunk in ipairs(file.hunks) do
+    local added, removed = hunk.diff.added, hunk.diff.removed
     local old_start = removed.start + (removed.count == 0 and 1 or 0)
     local new_start = added.start + (added.count == 0 and 1 or 0)
     add_context(old_start, new_start)
@@ -488,7 +318,8 @@ local function add_rows(rows, section, projected_hunks, old_rows)
     if fold_start + 1 < first - context then
       folds[#folds + 1] = { fold_start, first - context - 1 }
     end
-    add_block(removed.count, added.count, true)
+    add_block(removed.count, added.count, hunk)
+    hunk.range = { first = first, last = #rows }
     if removed.no_nl_at_eof then
       local old = old_rows or rows
       local lnum = content.old.projected[removed.start + removed.count - 1]
@@ -501,9 +332,6 @@ local function add_rows(rows, section, projected_hunks, old_rows)
       row.no_nl_at_eof = true
     end
     fold_start = #rows + context + 1
-    -- The changed rows include both sides in a unified patch, or alignment in a split.
-    projected_hunks[#projected_hunks + 1] =
-      { start = first, count = #rows - first + 1, staged = file.staged }
   end
   add_context(#content.old.lines + 1, #content.new.lines + 1)
   if fold_start < #rows then
@@ -537,36 +365,57 @@ local function project_inline(buf, capture, start, regions)
   end
 end
 
---- @param buf?     integer
---- @param old_buf? integer
+--- @param old_pane? Gitsigns.PatchPane
+--- @param new_pane? Gitsigns.PatchPane
 --- @param section  Gitsigns.PatchContent
---- @param staged?  boolean
-local function project_signs(buf, old_buf, section, staged)
-  local projected = {} --- @type table<integer, Gitsigns.Sign[]>
-  local hunks = section.hunks
+--- @param file     Gitsigns.PatchFile
+local function project_signs(old_pane, new_pane, section, file)
+  local hunks = file.hunks
   for i, hunk in ipairs(hunks) do
-    for _, sign in ipairs(Hunks.calc_signs(hunks[i - 1], hunk, hunks[i + 1])) do
-      local target, row = buf, section.new.projected[sign.lnum]
-      if not row then
-        target, row = old_buf, section.old.projected[hunk.removed.start]
-      end
-      if target and row then
-        local list = projected[target] or {}
-        list[#list + 1] = { lnum = row, type = sign.type, count = sign.count }
-        projected[target] = list
+    local diff = hunk.diff
+    --- @param pane? Gitsigns.PatchPane
+    --- @param lnum? integer
+    --- @param kind Gitsigns.SignType
+    --- @param count? integer
+    local function add(pane, lnum, kind, count)
+      if pane and lnum then
+        local row = assert(pane.rows[lnum])
+        local offset = assert(row.hunk_offset)
+        local signs = assert(row.hunk).signs
+        local list = signs[pane.buf] or {}
+        list[#list + 1] = { lnum = lnum, offset = offset, type = kind, count = count }
+        signs[pane.buf] = list
       end
     end
+
+    if diff.added.count > 0 then
+      local prev, next_hunk = hunks[i - 1], hunks[i + 1]
+      for _, sign in
+        ipairs(Hunks.calc_signs(prev and prev.diff, diff, next_hunk and next_hunk.diff))
+      do
+        add(new_pane, section.new.projected[sign.lnum], sign.type, sign.count)
+      end
+    end
+    -- Put deletion signs on the removed rows so they can be staged individually.
+    for offset = diff.added.count + 1, diff.removed.count do
+      local row = section.old.projected[diff.removed.start + offset - 1]
+      local count = offset == diff.added.count + 1 and diff.removed.count - diff.added.count or nil
+      add(old_pane, row, 'delete', count)
+    end
   end
-  for target, list in pairs(projected) do
-    Signs.add_signs(target, list, staged)
+
+  for _, hunk in ipairs(hunks) do
+    for target, list in pairs(hunk.signs) do
+      Signs.add_signs(target, list, file.staged)
+    end
   end
 end
 
 --- @param old_pane Gitsigns.PatchPane
 --- @param new_pane Gitsigns.PatchPane
 --- @param section  Gitsigns.PatchContent
---- @param staged?  boolean
-local function decorate(old_pane, new_pane, section, staged)
+--- @param file     Gitsigns.PatchFile
+local function decorate(old_pane, new_pane, section, file)
   local old = api.nvim_buf_is_valid(old_pane.buf) and old_pane.buf or nil
   local new = api.nvim_buf_is_valid(new_pane.buf) and new_pane.buf or nil
   if old then
@@ -576,8 +425,8 @@ local function decorate(old_pane, new_pane, section, staged)
     Overlay.apply(new, ns, section.new.syntax, section.new.projected)
   end
   local word_diff = DiffInt.run_word_diff
-  for _, hunk in ipairs(section.hunks) do
-    local removed, added = hunk.removed, hunk.added
+  for _, hunk in ipairs(file.hunks) do
+    local removed, added = hunk.diff.removed, hunk.diff.added
     if removed.count > 0 and added.count > 0 then
       -- Use the displayed text so columns exclude BOM and CRLF bytes hidden by decoding.
       local before =
@@ -588,7 +437,7 @@ local function decorate(old_pane, new_pane, section, staged)
       project_inline(new, section.new, added.start, adds)
     end
   end
-  project_signs(new, old, section, staged)
+  project_signs(old and old_pane or nil, new and new_pane or nil, section, file)
 end
 
 --- @param lnum integer
@@ -624,7 +473,7 @@ end
 
 --- @param buf  integer
 --- @param lnum integer
---- @param row  Gitsigns.PatchRow
+--- @param row  Gitsigns.PatchViewRow
 local function set_header_lines(buf, lnum, row)
   local blank = { { '', 'Normal' } } --- @type Gitsigns.VirtTextChunk[]
   local lines --- @type Gitsigns.VirtTextChunk[][]
@@ -701,7 +550,7 @@ local function headings_in_window(pane, win)
     return pos[1] + 1 + view.topfill + height
   end
 
-  local headers = pane.headers
+  local headers = pane.view.headers
   for i = header_index(headers, view.topline), #headers do
     local lnum = headers[i]
     -- The section banner can appear before its anchor and the first file.
@@ -1018,7 +867,7 @@ local function sync_folds(pane)
   local enabled, level = vim.wo[win].foldenable, vim.wo[win].foldlevel
   local closed = enabled
       and api.nvim_win_call(win, function()
-        return read_fold_states(pane.folds)
+        return read_fold_states(pane.view.folds)
       end)
     or {}
 
@@ -1039,7 +888,7 @@ local function sync_folds(pane)
     if vim.wo.foldenable ~= enabled then
       vim.wo.foldenable = enabled
     end
-    restore_fold_states(pane.folds, closed)
+    restore_fold_states(pane.view.folds, closed)
     fn.winrestview(view)
   end)
   peer.closed = closed
@@ -1160,7 +1009,7 @@ local function configure_pane_window(pane, digits)
   vim.wo.winbar = ' '
   vim.opt_local.winhighlight:append({ WinBar = 'Normal', WinBarNC = 'Normal' })
 
-  local first = pane.headers[1]
+  local first = pane.view.headers[1]
   if first then
     show_file_header(pane, first)
   else
@@ -1173,7 +1022,7 @@ end
 local function jump_file_header(pane, step)
   local current = api.nvim_get_current_win()
   local lnum = api.nvim_win_get_cursor(current)[1]
-  local headers = pane.headers
+  local headers = pane.view.headers
   local first = step > 0 and header_index(headers, lnum + 1) or header_index(headers, lnum) - 1
   local offset = step * (vim.v.count1 - 1)
   local index = math.max(1, math.min(#headers, first + offset))
@@ -1185,7 +1034,7 @@ end
 
 --- @param pane Gitsigns.PatchPane
 --- @param lnum integer
---- @return Gitsigns.PatchRow?
+--- @return Gitsigns.PatchViewRow?
 local function backing_diff_row(pane, lnum)
   local row = pane.rows[lnum]
   if row and row.header and fn.foldclosed(lnum) == lnum then
@@ -1237,7 +1086,7 @@ local function setup_pane(pane, win, digits, gutter)
     end
     local row = backing_diff_row(pane, api.nvim_win_get_cursor(0)[1])
     if row and row.file and not row.file.error then
-      opening = async.run(open_backing_diff, pane.repo, row, gutter)
+      opening = async.run(BackingDiff.open, pane.view.repo, row, gutter)
       opening:raise_on_error()
     end
   end, 'Open full file diff')
@@ -1247,6 +1096,9 @@ local function setup_pane(pane, win, digits, gutter)
   end, 'Show available keys')
 
   nmap('q', FileTree.close_tab, 'Close review')
+  nmap('R', function()
+    pane.view:refresh_async()
+  end, 'Refresh patch')
 
   if pane.peer then
     -- Wrapped lines and independent folds would shift the aligned rows.
@@ -1265,6 +1117,17 @@ local function setup_pane(pane, win, digits, gutter)
   })
 end
 
+--- @param pane  Gitsigns.PatchPane
+--- @param first integer
+--- @param lines string[]
+local function replace_pane_tail(pane, first, lines)
+  local buf = pane.buf
+  vim.bo[buf].modifiable = true
+  api.nvim_buf_set_lines(buf, first, -1, false, lines)
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].modified = false
+end
+
 --- Append just the new rows so existing marks, folds and buffer positions survive.
 --- @param pane  Gitsigns.PatchPane
 --- @param first integer
@@ -1275,10 +1138,11 @@ local function append_rows(pane, first)
   for i = first, #pane.rows do
     lines[#lines + 1] = pane.rows[i].text
   end
-  vim.bo[buf].modifiable = true
-  api.nvim_buf_set_lines(buf, first - 1, first == 1 and -1 or first - 1, false, lines)
-  vim.bo[buf].modifiable = false
-  vim.bo[buf].modified = false
+  local progress = pane.view.progress
+  if progress then
+    lines[#lines + 1] = progress
+  end
+  replace_pane_tail(pane, first - 1, lines)
 
   local max_lnum = 0
   for i = first, #pane.rows do
@@ -1335,6 +1199,14 @@ end
 --- @field source_buf     integer
 --- @field split          boolean
 --- @field revision?      string
+--- @field paths?         string[]
+--- @field cwd            string
+--- @field show_commit?   boolean
+--- @field staging?       boolean
+--- @field load_task?     Gitsigns.async.Task<nil>
+--- @field on_open?       fun(err?: any)
+--- @field progress?      string
+--- @field indexes        table<string, Gitsigns.PatchIndex>
 --- @field panes          Gitsigns.PatchPane[]                                Target pane first, then the base pane in split mode.
 --- @field hunks          Gitsigns.PatchHunk[]
 --- @field folds          [integer, integer][]
@@ -1342,21 +1214,28 @@ end
 --- @field file_headers   table<string, integer>
 --- @field max_lnum       integer
 --- @field sidebar?       Gitsigns.FileTree
+--- @field displayed?     boolean Layout is ready and the startup window no longer needs rollback.
 --- @field opened_tab?    integer
 --- @field startup?       { win: integer, buffer: Gitsigns.BufferHandle }
---- @field pending_visit? { key: string, keep_focus: boolean, lnum: integer }
+--- @field pending_visit? { key: string, keep_focus: boolean, lnum: integer, focus: integer }
 local PatchView = {}
 PatchView.__index = PatchView
 
+--- @return Gitsigns.PatchPane?, integer?
+function PatchView:visible_pane()
+  for _, pane in ipairs(self.panes) do
+    local win = pane_window(pane)
+    if win then
+      return pane, win
+    end
+  end
+end
+
 --- @param key        string
 --- @param keep_focus boolean
-function PatchView:visit(key, keep_focus)
-  local target = self.panes[1]
-  local win = pane_window(target)
-  if not win then
-    target = self.panes[2]
-    win = pane_window(target)
-  end
+--- @param focus?     integer Window to keep focused while waiting for a refreshed file.
+function PatchView:visit(key, keep_focus, focus)
+  local target, win = self:visible_pane()
   if not target or not win then
     return
   end
@@ -1365,8 +1244,12 @@ function PatchView:visit(key, keep_focus)
   local header = self.file_headers[key]
   if not header then
     -- The file list is ready before the contents of every section are available.
-    self.pending_visit =
-      { key = key, keep_focus = keep_focus, lnum = api.nvim_win_get_cursor(sidebar.win)[1] }
+    self.pending_visit = {
+      key = key,
+      keep_focus = keep_focus,
+      lnum = api.nvim_win_get_cursor(sidebar.win)[1],
+      focus = focus or sidebar.win,
+    }
     return
   end
 
@@ -1388,7 +1271,8 @@ function PatchView:visit_pending()
   local sidebar = self.sidebar
   if
     sidebar
-    and api.nvim_get_current_win() == sidebar.win
+    and api.nvim_win_is_valid(sidebar.win)
+    and api.nvim_get_current_win() == request.focus
     and api.nvim_win_get_cursor(sidebar.win)[1] == request.lnum
   then
     self:visit(request.key, request.keep_focus)
@@ -1412,7 +1296,7 @@ local function release_pane(pane)
   patch_panes[buf] = nil
   CurrentLineBlame.set_source(buf)
   Navigation.set_source(buf)
-  pane.repo:unref()
+  pane.view.repo:unref()
   Signs.clear_signs(buf)
   vim.schedule(function()
     update_headings(pane)
@@ -1444,20 +1328,17 @@ end
 --- @param side? 'old' | 'new'
 --- @return Gitsigns.PatchPane
 function PatchView:make_pane(side)
-  local repo = self.repo
   local buf = api.nvim_create_buf(false, true)
+  local repo = self.repo:ref()
 
   --- @type Gitsigns.PatchPane
   local pane = {
     buf = buf,
     side = side,
-    repo = repo:ref(),
+    view = self,
     rows = {},
-    hunks = self.hunks,
-    headers = self.headers,
     filler_text = '',
     header_windows = {},
-    folds = self.folds,
   }
 
   self.panes[#self.panes + 1] = pane
@@ -1531,7 +1412,7 @@ function PatchView:display(digits, comparison)
   }
 
   if FileTree.can_reuse_tab() then
-    -- Keep the startup buffer available until the patch finishes loading.
+    -- Keep the startup buffer available until the layout is ready.
     self.startup = {
       win = api.nvim_get_current_win(),
       buffer = DiffBuffers.hold(api.nvim_get_current_buf(), false, true),
@@ -1555,6 +1436,9 @@ function PatchView:display(digits, comparison)
       end
     end,
   })
+  self.sidebar:map('R', 'Refresh patch', function()
+    self:refresh_async()
+  end)
 
   api.nvim_set_current_win(win)
 
@@ -1567,6 +1451,8 @@ function PatchView:display(digits, comparison)
     setup_pane(old_pane, old_win, digits, gutter)
   end
   setup_pane(pane, win, digits, gutter)
+  self.displayed = true
+  self:release_startup(false)
 end
 
 --- Respect a focus change before opening. Once open, the review can load in the background.
@@ -1575,20 +1461,19 @@ function PatchView:is_active()
     return api.nvim_get_current_win() == self.source_win
       and api.nvim_get_current_buf() == self.source_buf
   end
-  for _, pane in ipairs(self.panes) do
-    if pane_window(pane) then
-      return true
-    end
-  end
-  return false
+  return self:visible_pane() ~= nil
 end
 
 --- @private
 --- @async
 --- @param source Gitsigns.DiffSource
---- @return Gitsigns.PatchCapture
-function PatchView:capture_source(source)
+--- @param active fun(): boolean
+--- @return Gitsigns.PatchCapture?
+function PatchView:capture_source(source, active)
   local text, filter = Sources.read(self.repo, source)
+  if not active() then
+    return
+  end
   local buf = api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = 'wipe'
   local ref = DiffBuffers.hold(buf, true, false)
@@ -1600,6 +1485,9 @@ function PatchView:capture_source(source)
       lines = api.nvim_buf_get_lines(buf, 0, -1, false)
       comparison = Sources.comparison_lines(self.repo, source, buf, filter)
     end
+    if not active() then
+      return
+    end
 
     Sources.set_filetype(buf, source.path)
     vim.bo[buf].modified = false
@@ -1607,6 +1495,7 @@ function PatchView:capture_source(source)
     return {
       syntax = Capture.capture_syntax(buf, 0, #lines),
       source = vim.tbl_extend('force', source, {
+        encoding = vim.bo[buf].fileencoding,
         lines = lines,
         filter = filter,
         contents = not blame_revision(source) and vim.startswith(source.mode, '100') and text
@@ -1659,26 +1548,15 @@ local function section_label(kind, entries)
   }
 end
 
---- @private
 --- @async
---- @param file Gitsigns.PatchFile
---- @return Gitsigns.PatchCapture? before
---- @return Gitsigns.PatchCapture? after
-function PatchView:capture_file(file)
-  local before = self:capture_source(file.old)
-  if self:is_active() then
-    return before, self:capture_source(file.new)
-  end
-end
-
---- @async
---- @param group Gitsigns.DiffSection
+--- @param kind? Gitsigns.DiffSectionKind
 --- @param entry Gitsigns.DiffEntry
+--- @param active fun(): boolean
 --- @return Gitsigns.PatchSection?
-function PatchView:read_file(group, entry)
+function PatchView:read_file(kind, entry, active)
   local header =
     fn.strtrans(entry.oldpath and (entry.oldpath .. ' → ' .. entry.path) or entry.path)
-  local staged = group.kind == 'staged'
+  local staged = kind == 'staged'
   local suffix = staged and '  ·  Staged' or ''
   if
     entry.before.kind ~= 'missing'
@@ -1689,28 +1567,35 @@ function PatchView:read_file(group, entry)
   end
   --- @type Gitsigns.PatchFile
   local file = {
-    key = FileTree.key(entry.path, group.kind),
+    key = FileTree.key(entry.path, kind),
     title = '  ' .. header .. suffix,
     status_col = suffix ~= '' and (#header + 2) or nil,
     stats = header_stats(entry.added, entry.removed),
     old = entry.before,
     new = entry.after,
     staged = staged,
+    hunks = {},
   }
   if entry.added == nil then
     return { file = file }
   end
 
-  local ok, old, new = pcall(self.capture_file, self, file)
-  if not self:is_active() then
+  local ok, old, new = pcall(function()
+    local before = self:capture_source(file.old, active)
+    if before and active() then
+      return before, self:capture_source(file.new, active)
+    end
+  end)
+  if not active() then
     return
   elseif not ok then
     file.error = 'Could not load patch: ' .. fn.strtrans(tostring(old))
     return { file = file }
   end
 
-  --- @cast old Gitsigns.PatchCapture
-  --- @cast new Gitsigns.PatchCapture
+  if not old or not new then
+    return
+  end
   local alignment_opts --- @type Gitsigns.DiffOpts?
   local opts = config.diff_opts
   if self.split and opts.internal and opts.ignore_blank_lines then
@@ -1718,6 +1603,9 @@ function PatchView:read_file(group, entry)
     alignment_opts.ignore_blank_lines = nil
   end
   local hunks = require('gitsigns.diff')(old.comparison, new.comparison)
+  for _, hunk in ipairs(hunks) do
+    file.hunks[#file.hunks + 1] = { staged = staged, file = file, diff = hunk, signs = {} }
+  end
   local first = hunks[1]
   if first then
     old.source.first_change = first.removed.start
@@ -1726,8 +1614,36 @@ function PatchView:read_file(group, entry)
   file.old, file.new = old.source, new.source
   return {
     file = file,
-    content = { old = old, new = new, hunks = hunks, alignment_opts = alignment_opts },
+    content = { old = old, new = new, alignment_opts = alignment_opts },
   }
+end
+
+--- @param file Gitsigns.PatchFile
+--- @param capture Gitsigns.PatchCapture
+--- @param comparison_base string
+function PatchView:track_index(file, capture, comparison_base)
+  local base = capture.source
+  local entry = base.intent_to_add
+    or (
+      base.kind == 'missing' and { kind = 'absent' }
+      or { kind = 'blob', oid = base.oid, mode = base.mode }
+    )
+  local index = self.indexes[base.path]
+  if not index then
+    index = {
+      base = base,
+      text = capture.comparison,
+      entry = entry,
+      comparison_base = comparison_base,
+      hunks = {},
+    }
+    self.indexes[base.path] = index
+  end
+  -- Git may have changed the index between the two comparisons.
+  if vim.deep_equal(entry, index.entry) then
+    file.index = index
+    vim.list_extend(index.hunks, file.hunks)
+  end
 end
 
 --- @param section    Gitsigns.PatchSection?
@@ -1748,9 +1664,9 @@ function PatchView:show(section, comparison)
   local folds = {} --- @type [integer, integer][]
 
   if section then
-    local header, context_folds =
-      add_rows(pane.rows, section, self.hunks, old_pane and old_pane.rows)
+    local header, context_folds = add_rows(pane.rows, section, old_pane and old_pane.rows)
     folds = context_folds
+    vim.list_extend(self.hunks, section.file.hunks)
     for _, target in ipairs(self.panes) do
       local row = assert(target.rows[header])
       row.header = true
@@ -1773,7 +1689,7 @@ function PatchView:show(section, comparison)
   end
 
   if section and section.content then
-    decorate(old_pane or pane, pane, section.content, section.file.staged)
+    decorate(old_pane or pane, pane, section.content, section.file)
   end
 
   local digits = #tostring(self.max_lnum)
@@ -1793,33 +1709,374 @@ function PatchView:show(section, comparison)
 end
 
 --- @async
---- @param paths       string[]?
---- @param cwd         string
---- @param show_commit boolean?
-function PatchView:load(paths, cwd, show_commit)
-  local comparison =
-    require('gitsigns.git.diff').read(self.repo, self.revision, paths, cwd, show_commit)
+--- @param task Gitsigns.async.Task<nil>
+function PatchView:load(task)
+  local function active()
+    return self.load_task == task and self:is_active()
+  end
+  if not active() then
+    return
+  end
+
+  local sidebar = self.sidebar
+  local previous --- @type Gitsigns.DiffNode?
+  local focus --- @type integer?
+  if sidebar then
+    previous = sidebar.current_file
+    if self.pending_visit then
+      previous = sidebar.nodes[self.pending_visit.key] or previous
+    end
+    focus = api.nvim_get_current_win()
+    self.progress = 'Refreshing patch...'
+    self:clear()
+  end
+
+  local comparison = git_diff.read(self.repo, self.revision, self.paths, self.cwd, self.show_commit)
+  if not active() then
+    return
+  end
+  local loaded, total = 0, 0
+  if sidebar then
+    if api.nvim_win_is_valid(sidebar.win) then
+      local displayed = not self.pending_visit and previous or nil
+      local node = sidebar:update(comparison.sections, comparison.commit, displayed)
+      if node and not self.pending_visit then
+        self:visit(node.key, true, focus)
+      end
+    end
+    for _, group in ipairs(comparison.sections) do
+      total = total + #group.entries
+    end
+    self.progress = ('Refreshing (%d/%d)'):format(loaded, total)
+    self:write_footer(self.progress)
+  end
   for _, group in ipairs(comparison.sections) do
     for i, entry in ipairs(group.entries) do
-      if not self:is_active() then
+      if not active() then
         return
       end
-      local section = self:read_file(group, entry)
+      local section = self:read_file(group.kind, entry, active)
       async.schedule()
-      if not section or not self:is_active() then
+      if not section or not active() then
         return
       end
 
       if i == 1 and group.kind then
         section.file.section_label = section_label(group.kind, group.entries)
       end
+      if section.content and not self.revision and not self.show_commit then
+        local file, content = section.file, section.content
+        self:track_index(file, file.staged and content.new or content.old, assert(comparison.base))
+      end
+      loaded = loaded + 1
+      if sidebar then
+        self.progress = ('Refreshing (%d/%d)'):format(loaded, total)
+      end
       self:show(section, comparison)
     end
   end
-
-  if #self.panes == 0 and self:is_active() then
+  if loaded == 0 and active() then
     self:show(nil, comparison)
   end
+end
+
+function PatchView:clear()
+  self.hunks, self.headers, self.folds, self.file_headers = {}, {}, {}, {}
+  self.indexes = {}
+  self.pending_visit = nil
+  self.max_lnum = 0
+  for _, pane in ipairs(self.panes) do
+    pane.rows, pane.closed = {}, nil
+    if api.nvim_buf_is_valid(pane.buf) then
+      for _, namespace in ipairs({ ns, ns_header, ns_filler, ns_fold }) do
+        api.nvim_buf_clear_namespace(pane.buf, namespace, 0, -1)
+      end
+      Signs.clear_signs(pane.buf)
+    end
+    local win = pane_window(pane)
+    if win then
+      api.nvim_win_call(win, function()
+        vim.cmd('normal! zE')
+      end)
+    end
+    update_headings(pane)
+  end
+  self:write_footer(self.progress)
+end
+
+--- @param text? string
+function PatchView:write_footer(text)
+  local lines = text and { text } or {}
+  for _, pane in ipairs(self.panes) do
+    if api.nvim_buf_is_valid(pane.buf) then
+      replace_pane_tail(pane, #pane.rows, lines)
+    end
+  end
+end
+
+function PatchView:start_load()
+  -- A superseded task can finish its current read and release its resources.
+  -- Only the current task can update the view or complete the open request.
+  local repo = self.repo:ref()
+  local task --- @type Gitsigns.async.Task<nil>
+  task = async.run(function()
+    async.schedule()
+    self:load(task)
+  end)
+  self.load_task = task
+  task:await(vim.schedule_wrap(function(err)
+    repo:unref()
+    if self.load_task ~= task then
+      return
+    end
+    self.load_task = nil
+    if self.progress or (err and self.displayed) then
+      local failure = self.progress and 'Could not refresh patch' or 'Could not load patch'
+      self.progress = nil
+      self:write_footer(err and failure or nil)
+    end
+    local on_open = self.on_open
+    if on_open then
+      self.on_open = nil
+      on_open(err)
+    elseif err then
+      message.error('%s', err)
+    end
+  end))
+end
+
+function PatchView:refresh_async()
+  if not self:is_active() then
+    return
+  end
+  if self.staging then
+    message.warn('Patch review is busy')
+    return
+  end
+  self:start_load()
+end
+
+--- @param hunk Gitsigns.PatchHunk
+--- @param state Gitsigns.PatchStage
+--- @param staged boolean All selected lines move in the same direction.
+local function update_hunk_signs(hunk, state, staged)
+  for buf, signs in pairs(hunk.signs) do
+    if api.nvim_buf_is_valid(buf) then
+      local moved = {} --- @type Gitsigns.Sign[]
+      for _, sign in ipairs(signs) do
+        if Staging.staged_at(state, sign.offset) ~= Staging.staged_at(hunk.staged, sign.offset) then
+          moved[#moved + 1] = sign
+        end
+      end
+      if #moved > 0 then
+        Signs.move_signs(buf, moved, staged)
+      end
+    end
+  end
+  hunk.staged = state
+end
+
+--- @param before Gitsigns.Hunk.Node
+--- @param after Gitsigns.Hunk.Node
+--- @return boolean
+local function touches(before, after)
+  return before.start + math.max(before.count, 1) == after.start + (after.count == 0 and 1 or 0)
+end
+
+--- @param before Gitsigns.PatchHunk
+--- @param after Gitsigns.PatchHunk
+--- @return boolean
+local function contiguous(before, after)
+  return before.file == after.file
+    and touches(before.diff.removed, after.diff.removed)
+    and touches(before.diff.added, after.diff.added)
+end
+
+--- @param rows Gitsigns.PatchViewRow[]
+--- @param hunk Gitsigns.PatchHunk
+--- @return integer first, integer last
+local function greedy_range(rows, hunk)
+  local function hunk_at(lnum)
+    local row = rows[lnum]
+    return row and row.hunk
+  end
+
+  local range = assert(hunk.range)
+  local first, last = range.first, range.last
+  local left, right = hunk, hunk
+  local prev = hunk_at(first - 1)
+  while prev and contiguous(prev, left) do
+    left = prev
+    first = assert(left.range).first
+    prev = hunk_at(first - 1)
+  end
+  local next_hunk = hunk_at(last + 1)
+  while next_hunk and contiguous(right, next_hunk) do
+    right = next_hunk
+    last = assert(right.range).last
+    next_hunk = hunk_at(last + 1)
+  end
+  return first, last
+end
+
+--- @param rows Gitsigns.PatchViewRow[]
+--- @param first integer
+--- @param last integer
+--- @param whole_hunk boolean
+--- @return table<Gitsigns.PatchHunk, Gitsigns.PatchSelection> selected, boolean has_unstaged
+local function select_hunks(rows, first, last, whole_hunk)
+  local selected = {} --- @type table<Gitsigns.PatchHunk, Gitsigns.PatchSelection>
+  local has_unstaged = false
+  for lnum = first, last do
+    local row = rows[lnum]
+    local hunk = row and row.hunk
+    if row and hunk then
+      local offsets = selected[hunk]
+      if offsets == nil then
+        local range = assert(hunk.range)
+        offsets = (whole_hunk or (first <= range.first and range.last <= last)) and true or {}
+        selected[hunk] = offsets
+      end
+      if offsets == true then
+        has_unstaged = has_unstaged or hunk.staged ~= true
+      else
+        local offset = assert(row.hunk_offset)
+        offsets[offset] = true
+        has_unstaged = has_unstaged or not Staging.staged_at(hunk.staged, offset)
+      end
+    end
+  end
+  return selected, has_unstaged
+end
+
+--- @async
+--- @param index? Gitsigns.PatchIndex
+--- @param selection table<Gitsigns.PatchHunk, Gitsigns.PatchSelection>
+--- @param staging boolean
+function PatchView:stage(index, selection, staging)
+  if not self:is_active() then
+    return
+  end
+  if self.staging or self.load_task then
+    message.warn('Patch review is busy')
+    return
+  end
+  if not index then
+    message.error(Staging.stale_patch)
+    return
+  end
+
+  self.staging = true
+  local repo = self.repo:ref()
+  local ok, err = pcall(function()
+    local updates = Staging.apply(repo, index, selection, staging, function()
+      return self:is_active()
+    end)
+    for hunk, state in pairs(updates) do
+      update_hunk_signs(hunk, state, staging)
+    end
+    local path = index.base.path
+    Git.notify_changed(vim.fs.joinpath(repo.toplevel, path))
+    require('gitsigns.manager').refresh_file(repo, path)
+  end)
+  repo:unref()
+  self.staging = nil
+  if not ok then
+    message.error('%s', err)
+  end
+end
+
+--- @param buf integer
+--- @return Gitsigns.PatchPane?
+local function staging_pane(buf)
+  local pane = patch_panes[buf]
+  if pane and (pane.view.revision or pane.view.show_commit) then
+    message.error('Hunk staging is available in working-tree patches')
+    return
+  end
+  return pane
+end
+
+--- @async
+--- @param buf integer
+--- @param lnum integer
+--- @param range? [integer, integer]
+--- @param greedy boolean
+function M.stage_hunk(buf, lnum, range, greedy)
+  local pane = staging_pane(buf)
+  if not pane then
+    return
+  end
+  local view = pane.view
+  local first, last = lnum, lnum
+  if range then
+    first, last = math.min(range[1], range[2]), math.max(range[1], range[2])
+  end
+  local start_row, end_row = pane.rows[first], pane.rows[last]
+  local file = start_row and start_row.file
+  if range and (not file or not end_row or file ~= end_row.file) then
+    message.error('Select lines in one patch file section')
+    return
+  end
+  if not file then
+    message.warn('No patch hunk at the cursor')
+    return
+  end
+  local cursor_hunk = start_row and start_row.hunk
+  if
+    not range
+    and greedy
+    and config.diff_opts.internal
+    and config.diff_opts.linematch
+    and cursor_hunk
+  then
+    first, last = greedy_range(pane.rows, cursor_hunk)
+  end
+  local selection, stage = select_hunks(pane.rows, first, last, range == nil)
+  if not next(selection) then
+    message.warn(range and 'No patch hunks in the selection' or 'No patch hunk at the cursor')
+    return
+  end
+  view:stage(file.index, selection, stage)
+end
+
+--- @async
+--- @param buf integer
+--- @param lnum integer
+function M.stage_buffer(buf, lnum)
+  local pane = staging_pane(buf)
+  if not pane then
+    return
+  end
+  local row = pane.rows[lnum]
+  local file = row and row.file
+  if not file then
+    message.warn('No patch file at the cursor')
+    return
+  end
+
+  local index = file.index
+  if not index then
+    if #file.hunks > 0 then
+      message.error(Staging.stale_patch)
+    else
+      message.warn('No unstaged hunks in this file')
+    end
+    return
+  end
+
+  local selection = {} --- @type table<Gitsigns.PatchHunk, Gitsigns.PatchSelection>
+  -- The staged and unstaged sections share the same index snapshot.
+  for _, hunk in ipairs(index.hunks) do
+    if hunk.staged ~= true then
+      selection[hunk] = true
+    end
+  end
+  if not next(selection) then
+    message.warn('No unstaged hunks in this file')
+    return
+  end
+  pane.view:stage(index, selection, true)
 end
 
 --- @param restore boolean
@@ -1884,6 +2141,10 @@ function M.open(repo, revision, paths, cwd, show_commit, source_win, source_buf,
     source_buf = source_buf,
     split = split,
     revision = revision,
+    paths = paths,
+    cwd = cwd,
+    show_commit = show_commit,
+    indexes = {},
     panes = {},
     hunks = {},
     folds = {},
@@ -1892,10 +2153,15 @@ function M.open(repo, revision, paths, cwd, show_commit, source_win, source_buf,
     max_lnum = 0,
   }, PatchView)
 
-  local ok, err = pcall(view.load, view, paths, cwd, show_commit)
-  view:release_startup(not ok)
-  if not ok then
-    view:discard()
+  local err = async.await(1, function(done)
+    view.on_open = done
+    view:start_load()
+  end)
+  if err then
+    if not view.displayed then
+      view:release_startup(true)
+      view:discard()
+    end
     error(err, 0)
   end
 end

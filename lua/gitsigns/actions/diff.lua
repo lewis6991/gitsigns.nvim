@@ -796,6 +796,7 @@ local function create_panel(context, comparison)
     sections = comparison.sections,
     commit = comparison.commit,
     changes = context.diff ~= 'none',
+    keep_just_staged = true,
     open_desc = 'Open file, show commit message, or toggle directory fold',
     can_navigate = function()
       return not self.active_action or self.active_action == 'refresh'

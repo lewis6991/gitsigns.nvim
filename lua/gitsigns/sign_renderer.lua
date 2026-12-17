@@ -137,6 +137,18 @@ function M.add_signs(bufnr, signs, staged)
 end
 
 --- @param bufnr integer
+--- @param signs Gitsigns.Sign[]
+--- @param staged boolean
+function M.move_signs(bufnr, signs, staged)
+  local from = staged and signs_normal or signs_staged
+  for _, sign in ipairs(signs) do
+    from:remove(bufnr, sign.lnum, sign.lnum)
+  end
+  M.add_signs(bufnr, signs, staged)
+  redraw_statuscol(bufnr)
+end
+
+--- @param bufnr integer
 function M.clear_signs(bufnr)
   signs_normal:remove(bufnr)
   signs_staged:remove(bufnr)
