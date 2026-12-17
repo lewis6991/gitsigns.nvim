@@ -20,7 +20,7 @@ end
 --- @field config table<Gitsigns.SignType,Gitsigns.SignConfig>
 --- @field staged boolean
 --- @field ns integer
---- @field signs table<integer,table<integer,[string,string?]?>?>
+--- @field signs table<integer,table<integer,[string,string?]?>?> Display data by buffer and mark ID.
 --- @field private _hl_cache table<Gitsigns.SignType,table<string,string>>
 local M = {}
 
@@ -66,19 +66,27 @@ end
 --- @param start_lnum? integer
 --- @param end_lnum? integer
 function M:remove(bufnr, start_lnum, end_lnum)
-  local buf_signs = self.signs[bufnr]
-  if start_lnum then
-    api.nvim_buf_clear_namespace(bufnr, self.ns, start_lnum - 1, end_lnum or start_lnum)
-    if not buf_signs then
-      return
-    end
-    for i = start_lnum, end_lnum or start_lnum do
-      buf_signs[i] = nil
-    end
-  else
+  if not start_lnum then
     self.signs[bufnr] = nil
     api.nvim_buf_clear_namespace(bufnr, self.ns, 0, -1)
+    return
   end
+
+  local first_row, end_row = start_lnum - 1, end_lnum or start_lnum
+  local buf_signs = self.signs[bufnr]
+  if buf_signs and next(buf_signs) then
+    local marks = api.nvim_buf_get_extmarks(
+      bufnr,
+      self.ns,
+      { first_row, 0 },
+      { end_row - 1, -1 },
+      {}
+    )
+    for _, mark in ipairs(marks) do
+      buf_signs[mark[1]] = nil
+    end
+  end
+  api.nvim_buf_clear_namespace(bufnr, self.ns, first_row, end_row)
 end
 
 ---@param bufnr integer
@@ -111,7 +119,6 @@ function M:add(bufnr, signs, filter)
 
       local sign_hl_group = self:hl(ty, 'hl')
       local ok, id_or_err = pcall(api.nvim_buf_set_extmark, bufnr, self.ns, lnum - 1, 0, {
-        id = lnum,
         sign_text = config.signcolumn and text or '',
         priority = config.sign_priority,
         sign_hl_group = self:hl(ty, 'hl'),
