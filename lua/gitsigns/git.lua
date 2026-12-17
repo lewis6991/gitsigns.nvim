@@ -200,6 +200,25 @@ function Obj:get_compare_text(revision, relpath)
   return stdout, stderr, filter
 end
 
+--- Subscribe to index changes reported by Gitsigns for this worktree.
+--- @param repo Gitsigns.Repo
+--- @param callback fun()
+--- @param group? integer
+--- @return integer
+function M.on_changed(repo, callback, group)
+  local prefix = vim.fs.normalize(repo.toplevel, { expand_env = false }):gsub('/$', '') .. '/'
+  return vim.api.nvim_create_autocmd('User', {
+    group = group,
+    pattern = 'GitSignsChanged',
+    callback = function(args)
+      local file = args.data and args.data.file
+      if file and vim.startswith(vim.fs.normalize(file, { expand_env = false }), prefix) then
+        callback()
+      end
+    end,
+  })
+end
+
 --- @param file string
 function M.notify_changed(file)
   vim.schedule(function()

@@ -1291,8 +1291,9 @@ end
 --- @param path? string Apply clean filters for this path when given.
 --- @param lines string[]
 --- @param encoding? string Encode UTF-8 lines with this file encoding before cleaning.
+--- @param write? boolean Store the object unless false.
 --- @return string? object, string? err
-function M:hash_object(path, lines, encoding)
+function M:hash_object(path, lines, encoding, write)
   -- Concatenate the lines into a single string to ensure EOL
   -- is respected
   local text = table.concat(lines, '\n')
@@ -1314,7 +1315,7 @@ function M:hash_object(path, lines, encoding)
     util.flatten({
       filter and required and { '-c', 'filter.' .. filter .. '.required=true' },
       'hash-object',
-      '-w',
+      write ~= false and '-w',
       path and { '--path', path },
       '--stdin',
     }),

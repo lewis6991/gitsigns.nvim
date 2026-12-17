@@ -959,7 +959,6 @@ return function(revision, paths, show_commit, opts)
 
   if not self.target then
     local prefix = self.repo.toplevel:gsub('/$', '') .. '/'
-
     api.nvim_create_autocmd('BufWritePost', {
       group = group,
       callback = function(args)
@@ -969,17 +968,7 @@ return function(revision, paths, show_commit, opts)
         end
       end,
     })
-
-    api.nvim_create_autocmd('User', {
-      group = group,
-      pattern = 'GitSignsChanged',
-      callback = function(args)
-        local file = args.data and args.data.file
-        if file and vim.startswith(file, prefix) then
-          refresh()
-        end
-      end,
-    })
+    git.on_changed(self.repo, refresh, group)
   end
   if not self.target then
     ready_panel = self

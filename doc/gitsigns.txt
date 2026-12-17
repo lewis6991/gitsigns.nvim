@@ -224,8 +224,11 @@ diff({revision}, {paths}, {opts}, {callback})                     *gitsigns.diff
     unstaged changes first. Partially staged files appear in both sections.
 
     In a working-tree patch, use |gitsigns.stage_hunk()| and
-    |gitsigns.stage_buffer()| to stage changes as you review them. The signs
-    update in place so you can keep reading the same patch.
+    |gitsigns.stage_buffer()| to stage changes and update their signs in
+    place. With |gitsigns-config-watch_gitdir| enabled, Gitsigns watches
+    external Git index changes and updates the signs for matching hunks.
+    The patch buffer is a snapshot. Refresh it manually with `R` to update
+    its contents and file sections from the latest saved files and index.
 
     • `--diff=unified` / `--diff=split`: layout (default: unified).
     • `]f` / `[f`: next / previous file.

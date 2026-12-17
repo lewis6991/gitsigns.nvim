@@ -131,20 +131,22 @@ end
 --- @param bufnr integer
 --- @param signs Gitsigns.Sign[]
 --- @param staged? boolean
-function M.add_signs(bufnr, signs, staged)
+--- @param offset? integer
+function M.add_signs(bufnr, signs, staged, offset)
   local renderer = staged and signs_staged or signs_normal
-  renderer:add(bufnr, signs)
+  renderer:add(bufnr, signs, nil, offset)
 end
 
 --- @param bufnr integer
 --- @param signs Gitsigns.Sign[]
 --- @param staged boolean
-function M.move_signs(bufnr, signs, staged)
+--- @param offset? integer
+function M.move_signs(bufnr, signs, staged, offset)
   local from = staged and signs_normal or signs_staged
   for _, sign in ipairs(signs) do
-    from:remove(bufnr, sign.lnum, sign.lnum)
+    from:remove(bufnr, sign.lnum + (offset or 0))
   end
-  M.add_signs(bufnr, signs, staged)
+  M.add_signs(bufnr, signs, staged, offset)
   redraw_statuscol(bufnr)
 end
 

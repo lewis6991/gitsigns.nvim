@@ -1,6 +1,7 @@
 local Git = require('gitsigns.git')
 local git_diff = require('gitsigns.git.diff')
 local Hunks = require('gitsigns.hunks')
+local DiffInt = require('gitsigns.diff_int')
 
 local M = {}
 
@@ -123,6 +124,90 @@ local function index_text(index, updates)
   return text, mode, encoding
 end
 
+--- @param index Gitsigns.PatchIndex
+--- @param mode string
+--- @param object? string
+--- @return Gitsigns.IndexEntry
+local function replacement_entry(index, mode, object)
+  return object and { kind = 'blob', oid = object, mode = mode }
+    or index.base.intent_to_add
+    or { kind = 'absent' }
+end
+
+--- Find a set of displayed hunk states that reproduces the new index. An
+--- external edit can include changes the patch cannot represent.
+--- @async
+--- @param repo Gitsigns.Repo
+--- @param index Gitsigns.PatchIndex
+--- @param entry Gitsigns.IndexEntry
+--- @param lines string[]
+--- @return table<Gitsigns.PatchHunk, Gitsigns.PatchStage>?
+function M.reconcile(repo, index, entry, lines)
+  local current = table.concat(lines, '\n')
+  local updates = {} --- @type table<Gitsigns.PatchHunk, Gitsigns.PatchStage>
+
+  --- @async
+  local function matches()
+    local ok, text, mode, encoding = pcall(index_text, index, updates)
+    if not ok or table.concat(text, '\n') ~= current then
+      return false
+    end
+    local oid
+    if mode ~= Git.FileMode.missing then
+      if mode ~= entry.mode then
+        return false
+      end
+      oid = repo:hash_object(index.base.path, text, encoding, false)
+      if not oid then
+        return false
+      end
+    end
+    return vim.deep_equal(replacement_entry(index, mode, oid), entry)
+  end
+
+  -- Try the two whole-file operations first. Git can group adjacent rendered
+  -- hunks into a single edit, even when every line has been staged or reset.
+  for _, staged in ipairs({ true, false }) do
+    for _, hunk in ipairs(index.hunks) do
+      updates[hunk] = staged
+    end
+    if matches() then
+      return updates
+    end
+  end
+
+  local edits = {} --- @type table<integer, Gitsigns.RawHunk>
+  local opts = { algorithm = 'myers', indent_heuristic = false, internal = true, vertical = false }
+  for _, edit in ipairs(DiffInt.run_diff_indices(table.concat(index.text, '\n'), current, opts)) do
+    edits[edit[1] + (edit[2] == 0 and 1 or 0)] = edit
+  end
+  for _, hunk in ipairs(index.hunks) do
+    local staged = hunk.file.staged --- @type Gitsigns.PatchStage
+    for _, state in ipairs({ hunk.staged, not hunk.file.staged }) do
+      local change = index_edit(hunk, state)
+      local edit = edits[edit_start(change)]
+      local added = change.added
+      if
+        state ~= hunk.file.staged
+        and edit
+        and change.removed.count == edit[2]
+        and added.count == edit[4]
+        and (
+          added.count == 0
+          or vim.deep_equal(added.lines, vim.list_slice(lines, edit[3], edit[3] + edit[4] - 1))
+        )
+      then
+        staged = state
+        break
+      end
+    end
+    updates[hunk] = staged
+  end
+  if matches() then
+    return updates
+  end
+end
+
 --- @async
 --- @param repo Gitsigns.Repo
 --- @param source Gitsigns.PatchSource
@@ -214,9 +299,7 @@ function M.apply(repo, index, selection, stage, is_active)
       object, err = repo:hash_object(path, text, encoding)
       assert(object, err)
     end
-    local replacement = object and { kind = 'blob', oid = object, mode = mode }
-      or index.base.intent_to_add
-      or { kind = 'absent' }
+    local replacement = replacement_entry(index, mode, object)
     local updated, err = repo:replace_index_entry(path, index.entry, replacement, function()
       local untracked = index.base.kind == 'missing' and not index.base.intent_to_add
       if

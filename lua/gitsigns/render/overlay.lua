@@ -109,12 +109,14 @@ end
 --- @param ns integer
 --- @param lines table<integer, Gitsigns.CapturedLine>
 --- @param rows? table<integer, integer> One-based source-to-destination rows.
-function M.apply(buf, ns, lines, rows)
+--- @param offset? integer Number of rows preceding the destination block.
+function M.apply(buf, ns, lines, rows, offset)
   for lnum, line in pairs(lines) do
     local row = rows and rows[lnum] or (not rows and lnum or nil)
     if row then
+      local buffer_row = row - 1 + (offset or 0)
       for _, layer in ipairs(line.layers) do
-        vim.api.nvim_buf_set_extmark(buf, ns, row - 1, layer.start_col, {
+        vim.api.nvim_buf_set_extmark(buf, ns, buffer_row, layer.start_col, {
           end_col = layer.end_col,
           hl_group = layer.hl_group,
           priority = layer.priority,

@@ -92,7 +92,8 @@ end
 ---@param bufnr integer
 ---@param signs Gitsigns.Sign[]
 --- @param filter? fun(line: integer):boolean
-function M:add(bufnr, signs, filter)
+--- @param offset? integer
+function M:add(bufnr, signs, filter, offset)
   if
     not config.signcolumn
     and not config.numhl
@@ -107,8 +108,9 @@ function M:add(bufnr, signs, filter)
   self.signs[bufnr] = buf_signs
 
   for _, sign in ipairs(signs) do
-    if (not filter or filter(sign.lnum)) and not self:contains(bufnr, sign.lnum) then
-      local lnum, ty = sign.lnum, sign.type
+    local lnum = sign.lnum + (offset or 0)
+    if (not filter or filter(lnum)) and not self:contains(bufnr, lnum) then
+      local ty = sign.type
       local cs = self.config[ty]
       local text = cs.text
       if config.signcolumn and cs.show_count and sign.count then
