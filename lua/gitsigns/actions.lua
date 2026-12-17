@@ -291,11 +291,13 @@ local function get_range(params)
   return range
 end
 
---- Stage the hunk at the cursor position, or all lines in the
---- given range. If {range} is provided, all lines in the given
---- range are staged. This supports partial-hunks, meaning if a
---- range only includes a portion of a particular hunk, only the
---- lines within the range will be staged.
+--- Stage the hunk under the cursor, or unstage it if it is already staged.
+--- Pass {range} to operate on selected lines, including part of a hunk.
+---
+--- In a working-tree patch (see [[gitsigns.diff()]]), keep the range within one
+--- file's Staged or Unstaged section. When a hunk replaces lines, selecting
+--- either side of a replacement selects the matching pair.
+--- At the cursor, greedy staging groups contiguous changes split by `linematch`.
 ---
 --- Attributes:
 --- - {async}
@@ -313,6 +315,17 @@ function M.stage_hunk(range, opts, callback)
   local bufnr = current_buf()
   local bcache = cache[bufnr]
   if not bcache then
+    if vim.bo[bufnr].filetype == 'gitsigns-patch' then
+      local patch = require('gitsigns.actions.diff_patch')
+      async_run(
+        callback,
+        patch.stage_hunk,
+        bufnr,
+        api.nvim_win_get_cursor(0)[1],
+        range,
+        opts.greedy ~= false
+      )
+    end
     return
   end
 
@@ -486,7 +499,8 @@ function M.undo_stage_hunk(callback)
   end)
 end
 
---- Stage all hunks in current buffer.
+--- Stage all unstaged hunks for the current file. In a working-tree patch,
+--- this is the file under the cursor in either section. See [[gitsigns.diff()]].
 ---
 --- Attributes:
 --- - {async}
@@ -497,6 +511,9 @@ function M.stage_buffer(callback)
     local bufnr = current_buf()
     local bcache = cache[bufnr]
     if not bcache then
+      if vim.bo[bufnr].filetype == 'gitsigns-patch' then
+        require('gitsigns.actions.diff_patch').stage_buffer(bufnr, api.nvim_win_get_cursor(0)[1])
+      end
       return
     end
 
@@ -1040,9 +1057,18 @@ C_meta.show = { raw_args = true }
 --- `diff` option to the layout name. `--unified` and `{ unified = true }`
 --- also select the unified layout.
 ---
+--- Patch view ~
+---
 --- Use `--patch` to append all file diffs into a single buffer, similar to the
---- output of `git diff` or tools such as `delta`. By default, it shows
---- unstaged changes, then staged changes. Partially staged files appear in both sections.
+--- output of `git diff` or tools such as `delta`. By default, the patch shows
+--- unstaged changes first. Partially staged files appear in both sections.
+---
+--- In a working-tree patch, use [[gitsigns.stage_hunk()]] and
+--- [[gitsigns.stage_buffer()]] to stage changes and update their signs in
+--- place. With [[gitsigns-config-watch_gitdir]] enabled, Gitsigns watches
+--- external Git index changes and updates the signs for matching hunks.
+--- The patch buffer is a snapshot. Refresh it manually with `R` to update
+--- its contents and file sections from the latest saved files and index.
 ---
 --- - `--diff=unified` / `--diff=split`: layout (default: unified).
 --- - `]f` / `[f`: next / previous file.
@@ -1050,6 +1076,7 @@ C_meta.show = { raw_args = true }
 --- - `za` on a file header: toggle its fold.
 --- - `<CR>` in the sidebar: jump to the file; `<S-CR>` keeps sidebar focus.
 --- - `<CR>` on a header or code line: open the full file diff in a new tab.
+--- - Press `R` in the patch or sidebar to start or restart a refresh from Git.
 --- - `q`: return to the review or close it.
 ---
 --- Panel keys ~
@@ -1126,35 +1153,52 @@ function M.diff(revision, paths, opts, callback)
   async_run(callback, require('gitsigns.actions.diff'), revision, paths, opts and opts.commit, opts)
 end
 
---- Remove diff options, preserving literal paths after --.
+--- Remove diff options before `--`. Other arguments after the revision are paths.
+--- Keep parsing after an unknown option so completion can use the remaining arguments.
 --- @param args string[]
---- @return Gitsigns.DiffPanelOpts
+--- @return Gitsigns.DiffPanelOpts opts
+--- @return string? err
 local function parse_diff_options(args)
   local opts = {} --- @type Gitsigns.DiffPanelOpts
+  local err --- @type string?
   local i = 1
   while args[i] and args[i] ~= '--' do
-    local mode = args[i] == '--unified' and 'unified' or args[i]:match('^%-%-diff=(.*)$')
-    if args[i] == '--commit' then
+    local arg = args[i]
+    if arg == '--commit' then
       opts.commit = true
       table.remove(args, i)
-    elseif args[i] == '--patch' then
+    elseif arg == '--patch' then
       opts.patch = true
       table.remove(args, i)
-    elseif mode then
-      --- @cast mode Gitsigns.DiffMode
-      opts.diff = mode
+    elseif arg == '--unified' then
+      opts.diff = 'unified'
       table.remove(args, i)
     else
-      i = i + 1
+      local mode = arg:match('^%-%-diff=(.*)$')
+      if mode then
+        --- @cast mode Gitsigns.DiffMode
+        opts.diff = mode
+        table.remove(args, i)
+      elseif i == 1 and vim.startswith(arg, '--') then
+        err = err or ('Unknown diff option: %s'):format(arg)
+        table.remove(args, i)
+      else
+        i = i + 1
+      end
     end
   end
-  return opts
+  return opts, err
 end
 
 --- Separate the optional revision from Git pathspecs.
 --- @param args string[]
 function C.diff(args)
-  local opts = parse_diff_options(args)
+  local opts, err = parse_diff_options(args)
+  if err then
+    message.error('%s', err)
+    return
+  end
+
   local revision = args[1]
   local first_path = 2
   if revision == '--' then

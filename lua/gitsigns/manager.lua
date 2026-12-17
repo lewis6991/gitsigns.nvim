@@ -169,18 +169,32 @@ local function reload_compare_text(bcache, staged)
     bcache.compare_text_head = text
     bcache.compare_filter_head = filter
   else
+    local repo, relpath = git_obj.repo, git_obj.relpath
+    local oid, mode = git_obj.object_name, git_obj.mode_bits
+    local index --- @type Gitsigns.IndexEntry?
     if bcache.file_mode then
       filter = bcache.compare_filter
       if not bcache.compare_text then
-        filter, err = git_obj.repo:get_filter(assert(git_obj.relpath))
+        filter, err = repo:get_filter(assert(relpath))
       end
       text = util.file_lines(git_obj.file)
     else
       text, err, filter = git_obj:get_compare_text()
+      if filter and not err and not git_obj.revision and relpath and oid then
+        if oid == repo:empty_blob() then
+          local entry = repo:index_entry(relpath)
+          if entry and entry.oid == oid and entry.mode == mode then
+            index = entry
+          end
+        else
+          index = { kind = 'blob', oid = oid, mode = mode }
+        end
+      end
     end
 
     bcache.compare_text = text
     bcache.compare_filter = filter
+    bcache.compare_index = index
     if not bcache.compare_text_head then
       bcache.compare_filter_head = nil
     end

@@ -19,6 +19,7 @@ local M = {
 --- @field file               string
 --- @field compare_text?      string[]
 --- @field compare_filter?    string Git filter associated with cached comparison text.
+--- @field compare_index?     Gitsigns.IndexEntry Index entry for a filtered comparison.
 --- @field hunks?             Gitsigns.Hunk.Hunk[]
 --- @field force_next_update? boolean
 --- @field head_oid?          string
@@ -63,6 +64,7 @@ function CacheEntry:invalidate(all)
     -- The below doesn't need to be invalidated
     -- if the buffer changes
     self.compare_text = nil
+    self.compare_index = nil
     self.compare_text_head = nil
   end
 end
@@ -236,45 +238,40 @@ function CacheEntry:stage_filtered_hunks(hunks)
 
   local repo = git_obj.repo
   local relpath = assert(git_obj.relpath)
-  local encoding = git_obj.encoding ~= '' and git_obj.encoding or 'utf-8'
-
-  --- @param lines string[]
-  --- @return string[]
-  local function encode(lines)
-    return vim.split(util.iconv(table.concat(lines, '\n'), 'utf-8', encoding), '\n')
+  local expected = self.compare_index
+  if not expected then
+    return 'Index changed; refresh before staging'
   end
-
-  local base_object, base_err = repo:hash_object(relpath, encode(text))
+  local encoding = git_obj.encoding
+  local base_object, base_err = repo:hash_object(relpath, text, encoding)
   if not base_object then
     return base_err
   end
+  if expected.oid ~= base_object then
+    return 'Index changed; refresh before staging'
+  end
 
   local candidate = require('gitsigns.hunks').apply_to_text(text, hunks)
-  local staged_object, stage_err = repo:hash_object(relpath, encode(candidate))
+  local staged_object, stage_err = repo:hash_object(relpath, candidate, encoding)
   if not staged_object then
     return stage_err
   end
 
-  -- The cleaned comparison must still describe the index we are replacing.
-  local current, index_err = repo:ls_files(git_obj.file)
-  if index_err then
-    return index_err
+  local updated, err = repo:replace_index_entry(
+    relpath,
+    expected,
+    { kind = 'blob', oid = staged_object, mode = expected.mode },
+    function()
+      if M.cache[self.bufnr] ~= self or not api.nvim_buf_is_valid(self.bufnr) then
+        return 'Buffer is no longer attached'
+      end
+    end
+  )
+  if not updated then
+    return err or 'Index changed; refresh before staging'
   end
 
-  if
-    not current
-    or current.has_conflicts
-    or current.object_name ~= base_object
-    or current.mode_bits ~= git_obj.mode_bits
-  then
-    return 'Index changed; refresh before staging'
-  end
-
-  if M.cache[self.bufnr] ~= self or not api.nvim_buf_is_valid(self.bufnr) then
-    return 'Buffer is no longer attached'
-  end
-
-  return git_obj:stage_blob(staged_object)
+  require('gitsigns.git').notify_changed(git_obj.file)
 end
 
 -- If a file contains has up to this amount of lines, then

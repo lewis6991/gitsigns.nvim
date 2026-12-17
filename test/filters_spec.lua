@@ -103,6 +103,26 @@ describe('Git filters', function()
     eq(original, api.nvim_buf_get_lines(0, 0, -1, false))
   end)
 
+  it('stages and unstages filtered hunks from the patch review', function()
+    api.nvim_buf_set_lines(0, 2, 3, false, { 'work:three' })
+    command('write')
+    command('Gitsigns diff --patch --diff=split')
+    helpers.expectf(function()
+      eq('gitsigns-patch', exec_lua('return vim.bo.filetype'))
+    end)
+    helpers.feed(']c')
+    eq('work:three', api.nvim_get_current_line())
+
+    command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      eq('stored:one\nstored:three\n', index_text())
+    end)
+    command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      eq('stored:one\nstored:two\n', index_text())
+    end)
+  end)
+
   it('stages a selected line and then the rest of the filtered buffer', function()
     command('setlocal noendofline nofixendofline')
     api.nvim_buf_set_lines(0, 1, 3, false, { 'work:ONE', 'work:TWO' })
@@ -124,6 +144,41 @@ describe('Git filters', function()
     helpers.stage_hunk({ 3, 3 })
     eq('stored:ONE\nstored:three\n', index_text())
     eq(original, helpers.fn.readfile(helpers.test_file))
+  end)
+
+  it('stages a filtered intent-to-add file from an attached buffer', function()
+    local path = helpers.scratch .. '/new.txt'
+    helpers.write_to_file(path, { 'header', 'work:new' }, { newline = '\r\n' })
+    helpers.git('add', '--intent-to-add', '--', 'new.txt')
+    helpers.edit(path)
+    helpers.wait_for_attach()
+    api.nvim_win_set_cursor(0, { 2, 0 })
+
+    command('Gitsigns stage_hunk')
+    helpers.expectf(function()
+      eq('stored:new\n', helpers.index_text('new.txt'))
+    end)
+  end)
+
+  it('holds the Git index lock while staging a filtered hunk', function()
+    api.nvim_buf_set_lines(0, 2, 3, false, { 'work:three' })
+    helpers.check({ signs = { changed = 1 } })
+    exec_lua(function()
+      local Repo = require('gitsigns.git.repo')
+      local update_index = Repo.update_index
+      Repo.update_index = function(self, ...)
+        Repo.update_index = update_index
+        _G.concurrent_add =
+          vim.system({ 'git', '-C', self.toplevel, 'add', '--', 'dummy.txt' }):wait()
+        return update_index(self, ...)
+      end
+    end)
+
+    helpers.stage_hunk({ 3, 3 })
+    eq('stored:one\nstored:three\n', index_text())
+    local attempted = exec_lua('return _G.concurrent_add')
+    eq(true, attempted.code ~= 0)
+    eq(true, attempted.stderr:find('index.lock', 1, true) ~= nil, attempted.stderr)
   end)
 
   it('stages the deletion when selecting the only row of an empty filtered buffer', function()

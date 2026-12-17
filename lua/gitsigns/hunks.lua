@@ -15,11 +15,13 @@ local min, max = math.min, math.max
 --- @field lines string[]
 --- @field no_nl_at_eof? true
 
---- @class (exact) Gitsigns.Hunk.Hunk
---- @field type Gitsigns.Hunk.Type
---- @field head string
+--- @class Gitsigns.Hunk.Edit
 --- @field added Gitsigns.Hunk.Node
 --- @field removed Gitsigns.Hunk.Node
+
+--- @class (exact) Gitsigns.Hunk.Hunk: Gitsigns.Hunk.Edit
+--- @field type Gitsigns.Hunk.Type
+--- @field head string
 --- @field vend integer
 
 --- @class (exact) Gitsigns.Hunk.Hunk_Public
@@ -134,7 +136,7 @@ end
 
 --- Apply hunks in diff order, using offsets into the original text.
 --- @param text string[]
---- @param hunks Gitsigns.Hunk.Hunk[]
+--- @param hunks Gitsigns.Hunk.Edit[]
 --- @return string[]
 function M.apply_to_text(text, hunks)
   -- The trailing empty entry represents the final newline and has no hunk line number.

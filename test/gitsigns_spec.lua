@@ -1394,6 +1394,36 @@ describe('gitsigns (with screen)', function()
     screen:expect({ any = [[{2:~}{5: }^his]] })
   end)
 
+  it('keeps statuscolumn signs after replacing rows above them', function()
+    setup_gitsigns(config)
+
+    local result = exec_lua(function()
+      local api = vim.api
+      local renderer = require('gitsigns.sign_renderer')
+      local buf = api.nvim_create_buf(false, true)
+      api.nvim_buf_set_lines(buf, 0, -1, true, { 'first file', 'second file change' })
+      renderer.statuscolumn(buf, 1)
+      renderer.add_signs(buf, { { lnum = 2, type = 'change' } })
+
+      api.nvim_buf_set_lines(buf, 0, 1, true, { 'first file addition', 'first file change' })
+      renderer.add_signs(buf, { { lnum = 1, type = 'add' }, { lnum = 2, type = 'change' } })
+
+      local function column_highlights()
+        local highlights = {}
+        for lnum = 1, 3 do
+          highlights[lnum] = renderer.statuscolumn(buf, lnum):match('%%#([^#]+)#') or ''
+        end
+        return highlights
+      end
+
+      local unstaged = column_highlights()
+      renderer.move_signs(buf, { { lnum = 3, type = 'change' } }, true)
+      return { unstaged = unstaged, staged = column_highlights() }
+    end)
+    eq({ 'GitSignsAdd', 'GitSignsChange', 'GitSignsChange' }, result.unstaged)
+    eq({ 'GitSignsAdd', 'GitSignsChange', 'GitSignsStagedChange' }, result.staged)
+  end)
+
   it('handles filenames with unicode characters', function()
     screen:try_resize(20, 2)
     setup_test_repo()

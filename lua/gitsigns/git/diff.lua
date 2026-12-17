@@ -1,5 +1,6 @@
 local util = require('gitsigns.util')
-local FileMode = require('gitsigns.git').FileMode
+local Git = require('gitsigns.git')
+local FileMode = Git.FileMode
 local uv = vim.uv
 
 local M = {}
@@ -33,6 +34,7 @@ local M = {}
 --- @field mode string
 --- @field oid string
 --- @field revision? string
+--- @field intent_to_add? Gitsigns.IndexEntry Git hides this entry in the comparison.
 
 --- @class (exact) Gitsigns.DiffSection
 --- @field kind? Gitsigns.DiffSectionKind
@@ -231,14 +233,15 @@ local function read_status(repo, git_opts, paths)
 end
 
 --- @param path string
+--- @param trust_file_mode boolean
 --- @param index_mode? string
 --- @return Gitsigns.GitFileMode?
-local function worktree_mode(path, index_mode)
+local function worktree_mode(path, trust_file_mode, index_mode)
   local stat = uv.fs_lstat(path)
   if not stat then
     return
   elseif stat.type == 'file' then
-    return FileMode.regular
+    return Git.regular_file_mode(stat.mode, trust_file_mode, index_mode)
   elseif stat.type == 'link' then
     return FileMode.symlink
   elseif
@@ -255,9 +258,10 @@ end
 --- @param path string
 --- @param entries Gitsigns.DiffEntry[]
 --- @param by_path table<string, Gitsigns.DiffEntry>
+--- @param trust_file_mode boolean
 --- @return Gitsigns.DiffEntry?
-local function add_untracked(repo, path, entries, by_path)
-  local mode = worktree_mode(repo.toplevel .. '/' .. path)
+local function add_untracked(repo, path, entries, by_path, trust_file_mode)
+  local mode = worktree_mode(repo.toplevel .. '/' .. path, trust_file_mode)
   if not mode then
     return
   end
@@ -314,11 +318,20 @@ local function read_worktree_diff(repo, base, git_opts, paths)
   local unstaged, unstaged_by_path = read_diff(repo, util.flatten({ args, '--ours' }), paths, ':0')
   local staged = read_diff(repo, util.flatten({ args, '--cached', base }), paths, base, ':0')
 
+  local trust_file_mode = repo:trust_file_mode()
   for _, change in ipairs(read_status(repo, git_opts, paths)) do
     if change.status == '??' then
-      local entry = add_untracked(repo, change.path, unstaged, unstaged_by_path)
+      local entry = add_untracked(repo, change.path, unstaged, unstaged_by_path, trust_file_mode)
       if entry then
         entry.status = '?'
+      end
+    elseif change.status == ' A' then
+      local entry = unstaged_by_path[change.path]
+      if entry and entry.before.kind == 'missing' then
+        local current = repo:index_entry(change.path)
+        -- A stale placeholder must fail comparison when staging.
+        entry.before.intent_to_add = current and current.kind == 'intent_to_add' and current
+          or { kind = 'intent_to_add' }
       end
     elseif change.ours_mode then
       local entry = unstaged_by_path[change.path]
@@ -341,8 +354,11 @@ local function read_worktree_diff(repo, base, git_opts, paths)
 
   -- Staged rows describe the index and display the working file.
   for _, entry in ipairs(staged) do
-    entry.worktree_mode = worktree_mode(repo.toplevel .. '/' .. entry.path, entry.after.mode)
-      or FileMode.missing
+    entry.worktree_mode = worktree_mode(
+      repo.toplevel .. '/' .. entry.path,
+      trust_file_mode,
+      entry.after.mode
+    ) or FileMode.missing
   end
 
   return {
@@ -372,6 +388,18 @@ end
 
 --- @async
 --- @param repo Gitsigns.Repo
+--- @return string
+function M.worktree_base(repo)
+  local head, _, code = repo:command({ 'rev-parse', '--verify', 'HEAD' }, { ignore_error = true })
+  if code == 0 then
+    return assert(head[1])
+  end
+  -- Hash the empty tree without writing an object, for repositories without commits.
+  return repo:empty_tree()
+end
+
+--- @async
+--- @param repo Gitsigns.Repo
 --- @param revision? string
 --- @param show_commit? boolean
 --- @return string? base Nil when showing a root commit.
@@ -392,11 +420,7 @@ local function resolve_comparison(repo, revision, show_commit)
     -- A merge is reviewed against its first parent. A root commit has no parent.
     commit, base = require('gitsigns.git.commit')(repo, target, 'message')
   elseif not revision then
-    local head, _, code = repo:command({ 'rev-parse', '--verify', 'HEAD' }, { ignore_error = true })
-
-    -- Hash the empty tree without writing an object, for repositories without commits.
-    base = code == 0 and head[1]
-      or repo:command({ 'hash-object', '-t', 'tree', '--stdin' }, { stdin = '' })[1]
+    base = M.worktree_base(repo)
   elseif from then
     base, target = resolve(repo, from), resolve(repo, assert(to))
     if dots == '...' then
@@ -469,10 +493,11 @@ function M.read(repo, revision, paths, cwd, show_commit)
       entry.status = '  '
     end
 
+    local trust_file_mode = repo:trust_file_mode()
     for _, change in ipairs(read_status(repo, git_opts, paths)) do
       local path = change.path
       if change.status == '??' then
-        add_untracked(repo, path, entries, by_path)
+        add_untracked(repo, path, entries, by_path, trust_file_mode)
       else
         local entry = by_path[path]
         if not entry then

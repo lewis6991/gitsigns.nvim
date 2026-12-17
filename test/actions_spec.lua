@@ -357,6 +357,8 @@ describe('actions', function()
     eq({ 'main' }, complete('ma', 'Gitsigns diff --commit ma'))
     eq({ '--', '--diff=', '--patch', '--unified' }, complete('--', 'Gitsigns diff --commit --'))
     eq({ '--diff=' }, complete('--d', 'Gitsigns diff --d'))
+    eq({ '--diff=' }, complete('--d', 'Gitsigns diff --mode=split --d'))
+    eq({ 'main' }, complete('ma', 'Gitsigns diff --mode=split ma'))
     eq(
       { '--diff=none', '--diff=split', '--diff=unified' },
       complete('--diff=', 'Gitsigns diff --diff=')

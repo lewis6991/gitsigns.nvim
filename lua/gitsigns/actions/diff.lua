@@ -796,6 +796,7 @@ local function create_panel(context, comparison)
     sections = comparison.sections,
     commit = comparison.commit,
     changes = context.diff ~= 'none',
+    keep_just_staged = true,
     open_desc = 'Open file, show commit message, or toggle directory fold',
     can_navigate = function()
       return not self.active_action or self.active_action == 'refresh'
@@ -941,16 +942,7 @@ return function(revision, paths, show_commit, opts)
     stop_watching()
   end
 
-  -- Reuse only a pristine startup window; existing work keeps its own tab.
-  if
-    #api.nvim_list_tabpages() > 1
-    or fn.winlayout()[1] ~= 'leaf' -- Floating UI does not count as an existing split.
-    or api.nvim_buf_get_name(0) ~= ''
-    or vim.bo.buftype ~= ''
-    or vim.bo.modified
-    or api.nvim_buf_line_count(0) > 1
-    or fn.getline(1) ~= ''
-  then
+  if not FileTree.can_reuse_tab() then
     vim.cmd.tabnew()
   end
 
@@ -967,7 +959,6 @@ return function(revision, paths, show_commit, opts)
 
   if not self.target then
     local prefix = self.repo.toplevel:gsub('/$', '') .. '/'
-
     api.nvim_create_autocmd('BufWritePost', {
       group = group,
       callback = function(args)
@@ -977,17 +968,7 @@ return function(revision, paths, show_commit, opts)
         end
       end,
     })
-
-    api.nvim_create_autocmd('User', {
-      group = group,
-      pattern = 'GitSignsChanged',
-      callback = function(args)
-        local file = args.data and args.data.file
-        if file and vim.startswith(file, prefix) then
-          refresh()
-        end
-      end,
-    })
+    git.on_changed(self.repo, refresh, group)
   end
   if not self.target then
     ready_panel = self
