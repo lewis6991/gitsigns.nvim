@@ -149,6 +149,37 @@ describe('gitsigns (with screen)', function()
       setup_gitsigns(config)
     end)
 
+    it('observes each edit once after reattaching a loaded buffer', function()
+      edit(test_file)
+      wait_for_attach()
+      exec_lua(function()
+        _G.line_events = 0
+        require('gitsigns.manager').on_lines(function()
+          _G.line_events = _G.line_events + 1
+        end)
+      end)
+
+      for _ = 1, 3 do
+        command('Gitsigns detach')
+        command('Gitsigns attach')
+        wait_for_attach()
+      end
+
+      api.nvim_buf_set_lines(0, 0, 1, false, { 'changed' })
+      eq(1, exec_lua('return _G.line_events'))
+      local hooks = api.nvim_get_autocmds({ group = 'gitsigns.attach', buffer = 0 })
+      eq(1, #hooks)
+
+      command('Gitsigns detach')
+      eq(0, #api.nvim_get_autocmds({ group = 'gitsigns.attach', buffer = 0 }))
+      api.nvim_buf_set_lines(0, 0, 1, false, { 'detached' })
+      eq(1, exec_lua('return _G.line_events'))
+      command('Gitsigns attach')
+      wait_for_attach()
+      api.nvim_buf_set_lines(0, 0, 1, false, { 'attached' })
+      eq(2, exec_lua('return _G.line_events'))
+    end)
+
     it('can setup mappings', function()
       edit(test_file)
       expectf(function()
