@@ -1261,6 +1261,50 @@ describe('show_deleted', function()
     cleanup()
   end)
 
+  --- @return integer
+  local function count_preview_namespaces()
+    local count = 0
+    for name in pairs(helpers.api.nvim_get_namespaces()) do
+      if name:match('^gitsigns_removed_win_') then
+        count = count + 1
+      end
+    end
+    return count
+  end
+
+  it('does not allocate deleted preview namespaces for clean splits', function()
+    setup_test_repo()
+    setup_gitsigns(test_config)
+    edit(test_file)
+    check({ status = { head = 'main', added = 0, changed = 0, removed = 0 } })
+
+    for _ = 1, 3 do
+      helpers.api.nvim_command('split | redraw! | close')
+    end
+    eq(0, count_preview_namespaces())
+  end)
+
+  it('reuses deleted preview namespaces without sharing live marks', function()
+    setup_test_repo()
+    local config = vim.deepcopy(test_config)
+    config.show_deleted = true
+    setup_gitsigns(config)
+    edit(test_file)
+    helpers.api.nvim_buf_set_lines(0, 1, 2, false, {})
+    expectf(function()
+      helpers.api.nvim_command('redraw!')
+      eq(1, count_deleted_preview_marks())
+    end)
+
+    for _ = 1, 3 do
+      helpers.api.nvim_command('vsplit | redraw!')
+      eq(2, count_deleted_preview_marks())
+      helpers.api.nvim_command('close')
+      eq(1, count_deleted_preview_marks())
+    end
+    eq(2, count_preview_namespaces())
+  end)
+
   it('prepares deleted preview metadata without eager capture', function()
     setup_test_repo({
       test_file_text = {

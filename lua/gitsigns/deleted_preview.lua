@@ -12,7 +12,9 @@ local M = {}
 local VIRT_LINE_LEN = 300
 local REMOVED_VIRT_LINE_HL = 'GitSignsDeleteVirtLn'
 local REMOVED_INLINE_HL = 'GitSignsDeleteVirtLnInLine'
-local win_ns = {} --- @type table<integer, {ns: integer, bufnr?: integer}>
+local win_ns = {} --- @type table<integer, {ns: integer, bufnr: integer}>
+local free_ns = {} --- @type integer[]
+local ns_count = 0
 local states = {} --- @type table<integer, {hunks: Gitsigns.Hunk.Hunk[], lines: table<Gitsigns.Hunk.Hunk, Gitsigns.CapturedLine[]>, source_bufs: table<string, Gitsigns.HunkPreview.SourceBuf>, pending?: table<Gitsigns.Hunk.Hunk, true>, scheduled?: boolean}>
 
 --- @param str string
@@ -185,21 +187,26 @@ local function show_deleted_placement(hunk)
   return row, above
 end
 
---- @param entry {ns: integer, bufnr?: integer}
-local function clear_win_entry(entry)
-  if entry.bufnr and api.nvim_buf_is_valid(entry.bufnr) then
+--- @param winid integer
+local function clear_win(winid)
+  local entry = win_ns[winid]
+  if not entry then
+    return
+  end
+
+  if api.nvim_buf_is_valid(entry.bufnr) then
     api.nvim_buf_clear_namespace(entry.bufnr, entry.ns, 0, -1)
   end
   api.nvim__ns_set(entry.ns, { wins = {} })
-  entry.bufnr = nil
+  win_ns[winid] = nil
+  free_ns[#free_ns + 1] = entry.ns
 end
 
 --- @param bufnr integer
 local function clear_buf_entries(bufnr)
   for winid, entry in pairs(win_ns) do
     if entry.bufnr == bufnr then
-      clear_win_entry(entry)
-      win_ns[winid] = nil
+      clear_win(winid)
     end
   end
 end
@@ -209,18 +216,19 @@ end
 --- @return integer
 local function get_win_ns(winid, bufnr)
   local entry = win_ns[winid]
-  if not entry then
-    entry = {
-      ns = api.nvim_create_namespace(('gitsigns_removed_win_%d'):format(winid)),
-    }
-    win_ns[winid] = entry
-  elseif entry.bufnr and entry.bufnr ~= bufnr and api.nvim_buf_is_valid(entry.bufnr) then
-    api.nvim_buf_clear_namespace(entry.bufnr, entry.ns, 0, -1)
+  if entry then
+    return entry.ns
   end
 
-  entry.bufnr = bufnr
-  api.nvim__ns_set(entry.ns, { wins = { winid } })
-  return entry.ns
+  -- Neovim keeps namespace names for the session, even after a window closes.
+  local ns = table.remove(free_ns)
+  if not ns then
+    ns_count = ns_count + 1
+    ns = api.nvim_create_namespace('gitsigns_removed_win_' .. ns_count)
+  end
+  api.nvim__ns_set(ns, { wins = { winid } })
+  win_ns[winid] = { ns = ns, bufnr = bufnr }
+  return ns
 end
 
 --- @param lines Gitsigns.CapturedLine[]
@@ -381,39 +389,28 @@ function M.prepare(bufnr)
 end
 
 --- @param winid integer
-local function clear_win(winid)
-  local entry = win_ns[winid]
-  if not entry then
-    return
-  end
-
-  clear_win_entry(entry)
-  win_ns[winid] = nil
-end
-
---- @param winid integer
 --- @param bufnr integer
 --- @param topline integer
 --- @param botline integer
 --- @return boolean
 function M.on_win(winid, bufnr, topline, botline)
-  if require('gitsigns.unified').get_view(winid) then
+  local state = states[bufnr]
+  if not state or #state.hunks == 0 or require('gitsigns.unified').get_view(winid) then
     clear_win(winid)
     return false
   end
 
-  local render_ns = get_win_ns(winid, bufnr)
-  local state = states[bufnr]
-  if not state or #state.hunks == 0 then
-    api.nvim_buf_clear_namespace(bufnr, render_ns, 0, -1)
-    return false
+  -- Keep marks while capture is pending only for the same buffer.
+  local prev = win_ns[winid]
+  if prev and prev.bufnr ~= bufnr then
+    clear_win(winid)
   end
 
   local visible = {} --- @type {row: integer, above: boolean, start_lnum: integer, lines: Gitsigns.CapturedLine[]}[]
   local missing = {} --- @type Gitsigns.Hunk.Hunk[]
   for _, hunk in ipairs(state.hunks) do
     local row, above = show_deleted_placement(hunk)
-    if row >= topline - 1 and row <= botline then
+    if hunk.removed.count > 0 and row >= topline - 1 and row <= botline then
       local lines = state.lines[hunk]
       if lines then
         visible[#visible + 1] = {
@@ -447,8 +444,13 @@ function M.on_win(winid, bufnr, topline, botline)
     return #visible > 0
   end
 
-  api.nvim_buf_clear_namespace(bufnr, render_ns, 0, -1)
+  if #visible == 0 then
+    clear_win(winid)
+    return false
+  end
 
+  local render_ns = get_win_ns(winid, bufnr)
+  api.nvim_buf_clear_namespace(bufnr, render_ns, 0, -1)
   for _, entry in ipairs(visible) do
     api.nvim_buf_set_extmark(bufnr, render_ns, entry.row, -1, {
       priority = 1000,
@@ -462,7 +464,7 @@ function M.on_win(winid, bufnr, topline, botline)
     })
   end
 
-  return #visible > 0
+  return true
 end
 
 do -- Module-level activation
