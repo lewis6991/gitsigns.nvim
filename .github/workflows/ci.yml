@@ -107,6 +107,7 @@ jobs:
           install: >-
             git
             make
+            perl
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-lua-luarocks
             mingw-w64-ucrt-x86_64-luajit
