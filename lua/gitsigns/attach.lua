@@ -21,6 +21,7 @@ local uv = vim.uv
 local M = {}
 
 local group = api.nvim_create_augroup('gitsigns.attach', {})
+local subscribed = {} --- @type table<integer, true>
 
 --- @param name string
 --- @return string? rel_path
@@ -64,13 +65,21 @@ local function on_lines(_, bufnr, _, first, last_orig, last_new, byte_count)
     -- call which indicates no changes.
     return
   end
-  return manager.handle_on_lines(bufnr, first, last_orig, last_new)
+  if manager.handle_on_lines(bufnr, first, last_orig, last_new) then
+    -- Returning true removes the Lua subscription without calling on_detach.
+    subscribed[bufnr] = nil
+    return true
+  end
 end
 
 --- @param _ 'reload'
 --- @param bufnr integer
 local function on_reload(_, bufnr)
-  assert(cache[bufnr]):invalidate()
+  local bcache = cache[bufnr]
+  if not bcache then
+    return
+  end
+  bcache:invalidate()
   dprint('Reload')
   manager.update_sync_debounced(bufnr)
 end
@@ -78,7 +87,7 @@ end
 --- @param _ 'detach'
 --- @param bufnr integer
 local function on_detach(_, bufnr)
-  api.nvim_clear_autocmds({ group = group, buffer = bufnr })
+  subscribed[bufnr] = nil
   M.detach(bufnr, true)
 end
 
@@ -419,13 +428,15 @@ M.attach = throttle_async({ hash = attach_hash }, function(opts)
     end)
   end
 
-  -- Make sure to attach before the first update (which is async) so we pick up
-  -- changes from BufReadCmd.
-  api.nvim_buf_attach(cbuf, false, {
-    on_lines = on_lines,
-    on_reload = on_reload,
-    on_detach = on_detach,
-  })
+  -- Subscribe before the first async update. A manual Gitsigns detach
+  -- cannot remove Lua buffer callbacks until the next edit or unload.
+  if not subscribed[cbuf] then
+    subscribed[cbuf] = api.nvim_buf_attach(cbuf, false, {
+      on_lines = on_lines,
+      on_reload = on_reload,
+      on_detach = on_detach,
+    }) or nil
+  end
 
   api.nvim_create_autocmd('BufWrite', {
     group = group,
@@ -472,6 +483,7 @@ function M.detach(bufnr, keep_signs)
     return
   end
 
+  api.nvim_clear_autocmds({ group = group, buffer = bufnr })
   manager.detach(bufnr, keep_signs)
 
   Cache.destroy(bufnr)

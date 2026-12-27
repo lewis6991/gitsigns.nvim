@@ -149,6 +149,42 @@ describe('gitsigns (with screen)', function()
       setup_gitsigns(config)
     end)
 
+    it('observes each edit once after reattaching a loaded buffer', function()
+      edit(test_file)
+      wait_for_attach()
+      exec_lua(function()
+        _G.line_events = 0
+        require('gitsigns.manager').on_lines(function()
+          _G.line_events = _G.line_events + 1
+        end)
+      end)
+
+      local function attach()
+        -- Hunks can be ready before the staged diff finishes. Only match this
+        -- attach's completion message in wait_for_attach().
+        command('Gitsigns clear_debug')
+        command('Gitsigns attach')
+        wait_for_attach()
+        eq(1, #api.nvim_get_autocmds({ group = 'gitsigns.attach', buffer = 0 }))
+      end
+
+      for _ = 1, 3 do
+        command('Gitsigns detach')
+        attach()
+      end
+
+      api.nvim_buf_set_lines(0, 0, 1, false, { 'changed' })
+      eq(1, exec_lua('return _G.line_events'))
+
+      command('Gitsigns detach')
+      eq(0, #api.nvim_get_autocmds({ group = 'gitsigns.attach', buffer = 0 }))
+      api.nvim_buf_set_lines(0, 0, 1, false, { 'detached' })
+      eq(1, exec_lua('return _G.line_events'))
+      attach()
+      api.nvim_buf_set_lines(0, 0, 1, false, { 'attached' })
+      eq(2, exec_lua('return _G.line_events'))
+    end)
+
     it('can setup mappings', function()
       edit(test_file)
       expectf(function()
