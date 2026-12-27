@@ -159,23 +159,28 @@ describe('gitsigns (with screen)', function()
         end)
       end)
 
-      for _ = 1, 3 do
-        command('Gitsigns detach')
+      local function attach()
+        -- Hunks can be ready before the staged diff finishes. Only match this
+        -- attach's completion message in wait_for_attach().
+        command('Gitsigns clear_debug')
         command('Gitsigns attach')
         wait_for_attach()
+        eq(1, #api.nvim_get_autocmds({ group = 'gitsigns.attach', buffer = 0 }))
+      end
+
+      for _ = 1, 3 do
+        command('Gitsigns detach')
+        attach()
       end
 
       api.nvim_buf_set_lines(0, 0, 1, false, { 'changed' })
       eq(1, exec_lua('return _G.line_events'))
-      local hooks = api.nvim_get_autocmds({ group = 'gitsigns.attach', buffer = 0 })
-      eq(1, #hooks)
 
       command('Gitsigns detach')
       eq(0, #api.nvim_get_autocmds({ group = 'gitsigns.attach', buffer = 0 }))
       api.nvim_buf_set_lines(0, 0, 1, false, { 'detached' })
       eq(1, exec_lua('return _G.line_events'))
-      command('Gitsigns attach')
-      wait_for_attach()
+      attach()
       api.nvim_buf_set_lines(0, 0, 1, false, { 'attached' })
       eq(2, exec_lua('return _G.line_events'))
     end)
