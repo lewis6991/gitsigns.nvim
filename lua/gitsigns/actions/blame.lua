@@ -347,8 +347,12 @@ local function sync_cursors(augroup, wins)
           return
         end
         local cur_cursor, cur_cursor_col = unpack(api.nvim_win_get_cursor(w))
-        if cursor_save and cursor_save ~= cur_cursor then
-          api.nvim_win_set_cursor(w, { cursor_save, vim.o.startofline and 0 or cur_cursor_col })
+        if cursor_save then
+          local line_count = api.nvim_buf_line_count(api.nvim_win_get_buf(w))
+          local lnum = math.min(cursor_save, line_count)
+          if lnum ~= cur_cursor then
+            api.nvim_win_set_cursor(w, { lnum, vim.o.startofline and 0 or cur_cursor_col })
+          end
         end
       end,
     })
@@ -681,6 +685,7 @@ function M.blame(opts)
       if api.nvim_win_is_valid(win) then
         cur_wlo.foldenable, cur_wlo.scrollbind, cur_wlo.wrap = unpack(cur_orig_wlo)
       end
+      api.nvim_del_augroup_by_id(group)
     end,
   })
 
